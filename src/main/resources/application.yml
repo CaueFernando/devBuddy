@@ -1,0 +1,57 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: devbuddy
+  threads:
+    virtual:
+      enabled: true
+
+devbuddy:
+  llm:
+    base-url: http://localhost:1235/v1
+    planner-base-url: ""
+    api-key: lm-studio
+    default-model: ""
+    planner-model: ""
+    worker-model: ""
+    temperature: 0.2
+    max-output-tokens: 8192
+    context-window-tokens: 32768
+    connect-timeout-seconds: 15
+    request-timeout-seconds: 600
+  agent:
+    max-iterations: 100
+    max-consecutive-errors: 5
+    max-subagent-depth: 1
+    max-concurrent-gpu-calls: 1
+    compact-threshold-ratio: 0.75
+  goal:
+    max-iterations-per-milestone: 40
+    max-attempts-per-milestone: 2
+    max-review-rounds: 1
+    auto-git-checkpoints: true
+    auto-approve-in-goal-mode: true
+  storage:
+    sessions-dir: data/sessions
+    skills-dir: skills
+    settings-file: data/settings.json
+  workspace:
+    default-path: ${user.dir}
+    projects-root: ${user.home}/DevBuddyProjects
+    max-file-read-lines: 800
+    max-tool-output-chars: 16000
+    command-timeout-seconds: 120
+    require-approval-for-commands: true
+    require-approval-for-writes: false
+  github:
+    api-base-url: https://api.github.com
+    default-private-repos: true
+  web:
+    enabled-by-default: true
+    search-endpoint: https://html.duckduckgo.com/html/
+    timeout-seconds: 15
+    max-fetch-chars: 8000
+    max-search-results: 6
+    allow-local-hosts: false

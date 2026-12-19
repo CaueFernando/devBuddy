@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DevBuddy — Orquestrador Agêntico Local</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app-shell">
+    <!-- Top Control Bar -->
+    <header class="topbar">
+        <div class="brand">
+            <span class="brand-logo">⚡</span>
+            <div>
+                <div class="brand-name">DevBuddy</div>
+                <div class="brand-sub">Local-First Agentic Orchestrator</div>
+            </div>
+        </div>
+
+        <div class="topbar-controls">
+            <div class="control-group">
+                <span id="llmStatusBadge" class="status-badge offline" title="Status do servidor LLM">
+                    <span class="dot"></span>
+                    <span id="llmStatusText">Verificando LM Studio...</span>
+                </span>
+                <button id="refreshStatusBtn" class="btn btn-icon" title="Atualizar status e modelos">↻</button>
+                <button id="githubConnectBtn" type="button" class="github-status-btn offline" title="Conectar conta do GitHub">
+                    <span class="dot"></span>
+                    <span id="githubStatusText">GitHub</span>
+                </button>
+            </div>
+
+            <label class="control-field" title="Modelo usado no planejamento (Arquiteto) e revisão (Quality Gate)">
+                <span>Orquestrador</span>
+                <select id="plannerModelSelect">
+                    <option value="">(mesmo do Dev)</option>
+                </select>
+            </label>
+
+            <label class="control-field" title="Modelo usado na execução de código e tool calling (Worker)">
+                <span>Dev (Worker)</span>
+                <select id="modelSelect">
+                    <option value="">(automático)</option>
+                </select>
+            </label>
+
+            <div class="control-field workspace-field">
+                <span>Projeto / Workspace</span>
+                <div class="workspace-actions-bar">
+                    <span id="workspaceDisplayBadge" class="workspace-current-chip" title="Workspace atual">
+                        <span class="folder-icon">📁</span>
+                        <span id="workspaceDisplayName">Nenhum</span>
+                    </span>
+                    <button id="newProjectBtn" type="button" class="btn btn-primary btn-sm" title="Criar novo projeto (pasta + Git + GitHub opcional)">
+                        + Novo Projeto
+                    </button>
+                    <button id="chooseWorkspaceBtn" type="button" class="btn btn-secondary btn-sm" title="Abrir pasta existente">
+                        Abrir
+                    </button>
+                    <a id="workspaceGitHubLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm hidden" title="Abrir repositório no GitHub">
+                        GitHub ↗
+                    </a>
+                    <button id="pushGitHubBtn" type="button" class="btn btn-secondary btn-sm hidden" title="Enviar commits locais para origin (git push)">
+                        ⬆ Push
+                    </button>
+                </div>
+            </div>
+
+            <label class="control-field">
+                <span>Modo</span>
+                <select id="modeSelect">
+                    <option value="PLAN_AND_EXECUTE">Plan &amp; Execute</option>
+                    <option value="AUTONOMOUS_GOAL">Autonomous Goal (Long-Running)</option>
+                    <option value="DIRECT">Direct</option>
+                </select>
+            </label>
+
+            <div class="toggles">
+                <label class="checkbox-label" title="Permitir write_file e edit_file sem confirmação">
+                    <input id="autoApproveWrites" type="checkbox" checked>
+                    <span>Auto-aprovar edições</span>
+                </label>
+                <label class="checkbox-label" title="Permitir run_command sem confirmação">
+                    <input id="autoApproveCommands" type="checkbox">
+                    <span>Auto-aprovar comandos</span>
+                </label>
+                <label class="checkbox-label" title="Permitir que o agente pesquise documentação e consulte URLs na internet (web_search / web_fetch)">
+                    <input id="webAccessEnabled" type="checkbox" checked>
+                    <span>Acesso à Web</span>
+                </label>
+            </div>
+
+            <div class="context-meter" title="Uso aproximado da janela de contexto">
+                <div class="context-labels">
+                    <span>Contexto</span>
+                    <span id="tokenCountText">0 / 32.768</span>
+                </div>
+                <div class="progress-track">
+                    <div id="tokenProgressBar" class="progress-fill" style="width: 0%"></div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <div class="main-layout">
+        <!-- Left Sidebar -->
+        <aside class="sidebar">
+            <div class="sidebar-section">
+                <div class="section-header">
+                    <span>Sessões</span>
+                    <button id="newSessionBtn" class="btn btn-primary btn-sm">+ Nova Sessão</button>
+                </div>
+                <div id="sessionList" class="session-list"></div>
+            </div>
+
+            <div class="sidebar-section plan-section">
+                <div class="section-header">
+                    <span>Plano Atual</span>
+                    <div class="plan-header-pills">
+                        <span id="planProgressBadge" class="plan-count hidden">0/0</span>
+                        <span id="sessionStatusPill" class="pill idle">IDLE</span>
+                    </div>
+                </div>
+                <div id="planList" class="plan-list">
+                    <div class="empty-hint">Nenhuma etapa planejada ainda.</div>
+                </div>
+                <button id="resumeGoalBtn" type="button" class="btn btn-primary btn-sm resume-goal-btn hidden">
+                    ▶ Retomar Meta
+                </button>
+            </div>
+
+            <div class="sidebar-section subagent-section">
+                <div class="section-header">
+                    <span>Subagentes</span>
+                </div>
+                <div id="subagentList" class="subagent-list">
+                    <div class="empty-hint">Nenhum subagente ativo.</div>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Main Workspace Timeline -->
+        <main class="chat-pane">
+            <div id="timeline" class="timeline">
+                <div class="welcome-card">
+                    <h2>Bem-vindo ao DevBuddy</h2>
+                    <p>Orquestrador agêntico local em Java 25 + Spring Boot otimizado para <strong>Google Gemma 4</strong> (<code>31B</code> Orquestrador + <code>26B-A4B</code> Dev).</p>
+                    <ul>
+                        <li>Confira se o <strong>Local Server</strong> do LM Studio está ativo (porta <code>1235</code>).</li>
+                        <li>Crie um projeto novo com Git e GitHub automático, ou abra uma pasta existente.</li>
+                        <li>Descreva o que deseja construir, investigar ou corrigir abaixo.</li>
+                    </ul>
+                    <div class="welcome-quick-actions">
+                        <button id="welcomeNewProjectBtn" type="button" class="btn btn-primary btn-sm">+ Criar Novo Projeto</button>
+                        <button id="welcomeOpenFolderBtn" type="button" class="btn btn-secondary btn-sm">📁 Abrir Pasta Existente</button>
+                        <button id="welcomeGithubBtn" type="button" class="btn btn-secondary btn-sm">🔗 Vincular GitHub</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Live Operation Focus Bar (Antigravity-style) -->
+            <div id="liveFocusBar" class="live-focus-bar hidden">
+                <span class="focus-spinner" aria-hidden="true"></span>
+                <span id="focusCategoryBadge" class="tool-category-pill cat-inference">⚡ Inferência</span>
+                <span id="focusDetailText" class="focus-detail-text">Aguardando...</span>
+                <span id="focusIterationText" class="focus-meta-pill">1/25</span>
+                <span id="focusElapsedText" class="focus-meta-pill">0s</span>
+            </div>
+
+            <!-- Footer Composer -->
+            <footer class="composer">
+                <textarea id="promptInput" rows="3" placeholder="Descreva a tarefa para o DevBuddy... (Enter envia, Shift+Enter quebra linha)"></textarea>
+                <div class="composer-actions">
+                    <button id="compactBtn" class="btn btn-secondary" title="Resumir mensagens antigas para liberar contexto/VRAM">
+                        Compactar Contexto
+                    </button>
+                    <button id="stopBtn" class="btn btn-danger" disabled>
+                        Parar
+                    </button>
+                    <button id="sendBtn" class="btn btn-primary">
+                        Enviar
+                    </button>
+                </div>
+            </footer>
+        </main>
+    </div>
+</div>
+
+<!-- Folder Picker Modal -->
+<div id="folderModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="folderModalTitle">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h3 id="folderModalTitle">📁 Selecionar Pasta do Projeto</h3>
+            <button id="closeFolderModalBtn" type="button" class="btn btn-icon" title="Fechar">✕</button>
+        </div>
+        <div class="modal-body">
+            <div id="folderRoots" class="folder-roots"></div>
+            <div class="folder-path-bar">
+                <button id="folderUpBtn" type="button" class="btn btn-secondary btn-sm">⬆ Subir</button>
+                <div id="folderCurrentPath" class="folder-current-path" title=""></div>
+            </div>
+            <div id="folderList" class="folder-list"></div>
+            <div class="folder-mkdir-bar">
+                <input id="newFolderNameInput" type="text" placeholder="Nome da nova pasta..." spellcheck="false">
+                <button id="createFolderBtn" type="button" class="btn btn-secondary btn-sm">+ Criar pasta</button>
+            </div>
+            <div id="folderModalError" class="folder-modal-error hidden"></div>
+        </div>
+        <div class="modal-footer">
+            <button id="cancelFolderBtn" type="button" class="btn btn-secondary">Cancelar</button>
+            <button id="confirmFolderBtn" type="button" class="btn btn-primary">Selecionar esta pasta</button>
+        </div>
+    </div>
+</div>
+
+<!-- New Project Modal (Antigravity-style) -->
+<div id="newProjectModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="newProjectModalTitle">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h3 id="newProjectModalTitle">🚀 Criar Novo Projeto</h3>
+            <button id="closeNewProjectModalBtn" type="button" class="btn btn-icon" title="Fechar">✕</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-field">
+                <label for="projectNameInput">Nome do projeto</label>
+                <input id="projectNameInput" type="text" placeholder="ex.: minha-api-java" spellcheck="false" autocomplete="off">
+                <span class="field-hint">Use letras, números, <code>-</code>, <code>_</code> ou <code>.</code> (sem espaços).</span>
+            </div>
+
+            <div class="form-field">
+                <label for="projectParentInput">Pasta base</label>
+                <div class="input-with-btn">
+                    <input id="projectParentInput" type="text" spellcheck="false">
+                    <button id="browseProjectParentBtn" type="button" class="btn btn-secondary btn-sm">Alterar...</button>
+                </div>
+                <div id="projectFullPathPreview" class="path-preview">Caminho: —</div>
+            </div>
+
+            <div class="form-field">
+                <label for="projectDescInput">Descrição (opcional)</label>
+                <input id="projectDescInput" type="text" placeholder="Breve resumo para o README e repositório no GitHub">
+            </div>
+
+            <label class="modal-checkbox">
+                <input id="projectInitGit" type="checkbox" checked>
+                <span>Inicializar Git local (branch <code>main</code>, <code>README.md</code>, <code>.gitignore</code> e commit inicial)</span>
+            </label>
+
+            <div class="github-box">
+                <div id="projectGithubConnectedPanel" class="hidden">
+                    <label class="modal-checkbox">
+                        <input id="projectCreateGithub" type="checkbox" checked>
+                        <span>Criar repositório no GitHub automaticamente (<strong id="projectGithubUser">@user</strong>) e fazer push inicial</span>
+                    </label>
+                    <div class="form-inline-row">
+                        <label for="projectGithubVisibility">Visibilidade:</label>
+                        <select id="projectGithubVisibility">
+                            <option value="private">🔒 Privado</option>
+                            <option value="public">🌐 Público</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="projectGithubDisconnectedPanel" class="github-disconnected-callout">
+                    <span>Vincule sua conta do GitHub para criar o repositório remoto automaticamente junto com o projeto.</span>
+                    <button id="connectGithubFromProjectBtn" type="button" class="btn btn-secondary btn-sm">🔗 Vincular GitHub agora</button>
+                </div>
+            </div>
+
+            <div id="newProjectError" class="folder-modal-error hidden"></div>
+        </div>
+        <div class="modal-footer">
+            <button id="cancelNewProjectBtn" type="button" class="btn btn-secondary">Cancelar</button>
+            <button id="confirmNewProjectBtn" type="button" class="btn btn-primary">Criar Projeto</button>
+        </div>
+    </div>
+</div>
+
+<!-- GitHub Account Modal -->
+<div id="githubModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="githubModalTitle">
+    <div class="modal-dialog modal-dialog-sm">
+        <div class="modal-header">
+            <h3 id="githubModalTitle">🔗 Conta do GitHub</h3>
+            <button id="closeGithubModalBtn" type="button" class="btn btn-icon" title="Fechar">✕</button>
+        </div>
+        <div class="modal-body">
+            <div id="githubConnectedView" class="hidden">
+                <div class="github-profile-card">
+                    <div>
+                        <div class="github-profile-name" id="githubConnectedName">—</div>
+                        <div class="github-profile-handle">
+                            <a id="githubConnectedLink" href="#" target="_blank" rel="noopener noreferrer">@user</a>
+                            · Token: <code id="githubMaskedToken">****</code>
+                        </div>
+                        <div class="field-hint" id="githubTokenSourceHint">Armazenado localmente em <code>data/settings.json</code> (ignorado no Git).</div>
+                    </div>
+                </div>
+                <div class="github-disconnect-row">
+                    <button id="disconnectGithubBtn" type="button" class="btn btn-danger btn-sm">Desconectar conta</button>
+                </div>
+            </div>
+
+            <div id="githubDisconnectedView">
+                <p class="modal-desc">
+                    Conecte um <strong>Personal Access Token</strong> do GitHub com permissão <code>repo</code>. O token é salvo apenas localmente em <code>data/settings.json</code> (nunca vai para commits nem URLs de remote).
+                </p>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/settings/tokens/new?scopes=repo&description=DevBuddy" target="_blank" rel="noopener noreferrer">
+                    Gerar Token no GitHub ↗
+                </a>
+                <div class="form-field" style="margin-top: 10px;">
+                    <label for="githubTokenInput">Personal Access Token</label>
+                    <input id="githubTokenInput" type="password" placeholder="ghp_... ou github_pat_..." autocomplete="off" spellcheck="false">
+                </div>
+            </div>
+
+            <div id="githubModalError" class="folder-modal-error hidden"></div>
+        </div>
+        <div class="modal-footer">
+            <button id="cancelGithubBtn" type="button" class="btn btn-secondary">Fechar</button>
+            <button id="confirmGithubConnectBtn" type="button" class="btn btn-primary">Validar e Conectar</button>
+        </div>
+    </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
