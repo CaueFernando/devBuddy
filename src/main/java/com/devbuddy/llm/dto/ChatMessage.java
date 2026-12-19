@@ -24,6 +24,12 @@ public class ChatMessage {
     private String role;
     private String content;
 
+    /**
+     * Optional image attachments stored as base64 data URLs ({@code data:image/...;base64,...}).
+     * Transformed to OpenAI Vision content arrays on the wire by {@code OpenAiCompatibleLlmClient}.
+     */
+    private List<String> images;
+
     @JsonProperty("tool_call_id")
     private String toolCallId;
 
@@ -38,6 +44,11 @@ public class ChatMessage {
 
     public static ChatMessage user(String content) {
         return ChatMessage.builder().role("user").content(content).build();
+    }
+
+    public static ChatMessage userWithImages(String content, List<String> images) {
+        List<String> cleanImages = (images == null || images.isEmpty()) ? null : List.copyOf(images);
+        return ChatMessage.builder().role("user").content(content).images(cleanImages).build();
     }
 
     public static ChatMessage assistant(String content) {

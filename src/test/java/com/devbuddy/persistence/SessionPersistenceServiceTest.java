@@ -30,6 +30,9 @@ class SessionPersistenceServiceTest {
         AgentSession session = new AgentSession("abc12345", "Projeto Teste", tempDir.toString());
         session.setMode(AgentMode.AUTONOMOUS_GOAL);
         session.setModel("qwen3-coder-30b-a3b-instruct");
+        session.recordInference("ORCHESTRATOR", 1200L);
+        session.recordInference("CODER", 3400L);
+        session.recordInference("CODER", 600L);
         session.addMessage(ChatMessage.user("Crie uma API"));
         session.setPlan(List.of(PlanStep.builder().title("Marco 1").status("done").build()));
         session.setGoalState(GoalState.builder()
@@ -62,9 +65,28 @@ class SessionPersistenceServiceTest {
         assertThat(data.getId()).isEqualTo("abc12345");
         assertThat(data.getMode()).isEqualTo(AgentMode.AUTONOMOUS_GOAL);
         assertThat(data.getGoalState().getMilestones().getFirst().getCheckpointHash()).isEqualTo("a1b2c3d");
+        assertThat(data.getOrchestratorInferences()).isEqualTo(1);
+        assertThat(data.getCoderInferences()).isEqualTo(2);
+        assertThat(data.getOrchestratorTokens()).isEqualTo(1200L);
+        assertThat(data.getCoderTokens()).isEqualTo(4000L);
         assertThat(data.getEvents()).hasSize(1);
 
         service.delete("abc12345");
         assertThat(service.loadAll()).isEmpty();
+    }
+
+    @Test
+    void loadsLegacySessionJsonWithoutInferenceFields(@TempDir Path tempDir) throws Exception {
+        java.nio.file.Files.writeString(tempDir.resolve("legacy1.json"), """
+                {"id":"legacy1","title":"Antiga","workspacePath":"C:/tmp","autoApproveWrites":true,"autoApproveCommands":false,"lastPromptTokens":0,"totalTokensUsed":0,"history":[],"plan":[],"events":[]}
+                """);
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(tempDir.toString());
+        SessionPersistenceService service = new SessionPersistenceService(props, new ObjectMapper());
+
+        List<PersistedSessionData> loaded = service.loadAll();
+        assertThat(loaded).hasSize(1);
+        assertThat(loaded.getFirst().getOrchestratorInferences()).isNull();
+        assertThat(loaded.getFirst().getCoderInferences()).isNull();
     }
 }

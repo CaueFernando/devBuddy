@@ -10,15 +10,16 @@ spring:
 
 devbuddy:
   llm:
-    base-url: http://localhost:1235/v1
+    base-url: http://localhost:11434/v1
     planner-base-url: ""
-    api-key: lm-studio
+    api-key: ollama
     default-model: ""
-    planner-model: ""
-    worker-model: ""
-    temperature: 0.2
-    max-output-tokens: 8192
-    context-window-tokens: 32768
+    planner-model: devbuddy-orchestrator:latest
+    worker-model: devbuddy-coder:latest
+    temperature: 0.85
+    top-p: 0.95
+    max-output-tokens: 16384
+    context-window-tokens: 131072
     connect-timeout-seconds: 15
     request-timeout-seconds: 600
   agent:
@@ -28,9 +29,11 @@ devbuddy:
     max-concurrent-gpu-calls: 1
     compact-threshold-ratio: 0.75
   goal:
-    max-iterations-per-milestone: 40
-    max-attempts-per-milestone: 2
+    max-iterations-per-milestone: 0
+    max-attempts-per-milestone: 3
     max-review-rounds: 1
+    orchestrator-checkin-interval: 0
+    review-only-at-end: true
     auto-git-checkpoints: true
     auto-approve-in-goal-mode: true
   storage:
@@ -47,6 +50,8 @@ devbuddy:
     require-approval-for-writes: false
   github:
     api-base-url: https://api.github.com
+    oauth-base-url: https://github.com
+    oauth-client-id: ""
     default-private-repos: true
   web:
     enabled-by-default: true
@@ -55,3 +60,5 @@ devbuddy:
     max-fetch-chars: 8000
     max-search-results: 6
     allow-local-hosts: false
+  browser:
+    auto-open: true

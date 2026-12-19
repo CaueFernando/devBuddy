@@ -19,6 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 /**
  * Manages active {@link AgentSession} instances, persists them to disk, and dispatches
@@ -28,6 +29,11 @@ import java.util.concurrent.Executors;
 @Service
 @RequiredArgsConstructor
 public class SessionManager {
+
+    private static final int MAX_IMAGES_PER_MESSAGE = 4;
+    private static final int MAX_IMAGE_DATA_URL_CHARS = 6_000_000;
+    private static final Pattern VALID_IMAGE_DATA_URL =
+            Pattern.compile("^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$");
 
     private final DevBuddyProperties properties;
     private final AgentOrchestrator orchestrator;
@@ -47,7 +53,7 @@ public class SessionManager {
             AgentSession session = new AgentSession(data.getId(), data.getTitle(), data.getWorkspacePath());
             session.setModel(data.getModel());
             session.setPlannerModel(data.getPlannerModel());
-            session.setMode(data.getMode() != null ? data.getMode() : AgentMode.PLAN_AND_EXECUTE);
+            session.setMode(normalizeMode(data.getMode()));
             session.setAutoApproveWrites(data.isAutoApproveWrites());
             session.setAutoApproveCommands(data.isAutoApproveCommands());
             session.setWebAccessEnabled(data.getWebAccessEnabled() != null
@@ -55,6 +61,10 @@ public class SessionManager {
                     : properties.getWeb().isEnabledByDefault());
             session.setLastPromptTokens(data.getLastPromptTokens());
             session.setTotalTokensUsed(data.getTotalTokensUsed());
+            session.setOrchestratorInferences(data.getOrchestratorInferences() != null ? data.getOrchestratorInferences() : 0);
+            session.setCoderInferences(data.getCoderInferences() != null ? data.getCoderInferences() : 0);
+            session.setOrchestratorTokens(data.getOrchestratorTokens() != null ? data.getOrchestratorTokens() : 0L);
+            session.setCoderTokens(data.getCoderTokens() != null ? data.getCoderTokens() : 0L);
             session.setStatus(AgentSession.Status.IDLE);
             session.setUpdatedAt(data.getUpdatedAt() != null ? data.getUpdatedAt() : Instant.now());
             session.replaceHistory(data.getHistory() != null ? data.getHistory() : List.of());
@@ -114,7 +124,7 @@ public class SessionManager {
         } else if (properties.getLlm().getPlannerModel() != null && !properties.getLlm().getPlannerModel().isBlank()) {
             session.setPlannerModel(properties.getLlm().getPlannerModel().trim());
         }
-        session.setMode(mode != null ? mode : AgentMode.PLAN_AND_EXECUTE);
+        session.setMode(normalizeMode(mode));
         session.setAutoApproveWrites(autoApproveWrites != null
                 ? autoApproveWrites
                 : !properties.getWorkspace().isRequireApprovalForWrites());
@@ -158,9 +168,17 @@ public class SessionManager {
     }
 
     public void submitMessage(String sessionId, String prompt) {
-        if (prompt == null || prompt.isBlank()) {
+        submitMessage(sessionId, prompt, List.of());
+    }
+
+    public void submitMessage(String sessionId, String prompt, List<String> images) {
+        List<String> validImages = validateImages(images);
+        boolean hasPrompt = prompt != null && !prompt.isBlank();
+        if (!hasPrompt && validImages.isEmpty()) {
             throw new IllegalArgumentException("A mensagem não pode ser vazia.");
         }
+        String trimmed = hasPrompt ? prompt.trim() : "Analise a(s) imagem(ns) anexada(s).";
+
         AgentSession session = getRequiredSession(sessionId);
         synchronized (session) {
             if (session.getStatus() == AgentSession.Status.RUNNING
@@ -169,11 +187,10 @@ public class SessionManager {
             }
             session.setStatus(AgentSession.Status.RUNNING);
         }
-        String trimmed = prompt.trim();
         if (session.getMode() == AgentMode.AUTONOMOUS_GOAL) {
             virtualExecutor.submit(() -> {
                 try {
-                    goalOrchestrator.runGoal(session, trimmed);
+                    goalOrchestrator.runGoal(session, trimmed, validImages);
                 } finally {
                     saveSession(session);
                 }
@@ -181,12 +198,36 @@ public class SessionManager {
         } else {
             virtualExecutor.submit(() -> {
                 try {
-                    orchestrator.runTurn(session, trimmed);
+                    orchestrator.runTurn(session, trimmed, validImages);
                 } finally {
                     saveSession(session);
                 }
             });
         }
+    }
+
+    private List<String> validateImages(List<String> images) {
+        if (images == null || images.isEmpty()) {
+            return List.of();
+        }
+        if (images.size() > MAX_IMAGES_PER_MESSAGE) {
+            throw new IllegalArgumentException("Máximo de " + MAX_IMAGES_PER_MESSAGE + " imagens por mensagem.");
+        }
+        java.util.ArrayList<String> clean = new java.util.ArrayList<>();
+        for (String img : images) {
+            if (img == null || img.isBlank()) {
+                continue;
+            }
+            String trimmed = img.trim();
+            if (trimmed.length() > MAX_IMAGE_DATA_URL_CHARS) {
+                throw new IllegalArgumentException("Uma das imagens anexadas excede o limite máximo permitido.");
+            }
+            if (!VALID_IMAGE_DATA_URL.matcher(trimmed).matches()) {
+                throw new IllegalArgumentException("Formato de imagem inválido. Use PNG, JPEG, WebP ou GIF em base64.");
+            }
+            clean.add(trimmed);
+        }
+        return List.copyOf(clean);
     }
 
     public void resumeGoal(String sessionId) {
@@ -233,6 +274,10 @@ public class SessionManager {
         boolean result = contextCompactor.compact(session, session.getModel(), new CancellationToken());
         saveSession(session);
         return result;
+    }
+
+    public static AgentMode normalizeMode(AgentMode mode) {
+        return mode == AgentMode.DIRECT ? AgentMode.DIRECT : AgentMode.AUTONOMOUS_GOAL;
     }
 
     public int getContextWindowTokens() {

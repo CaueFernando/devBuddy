@@ -11,6 +11,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -58,6 +59,117 @@ public class GitHubService {
             boolean isPrivate,
             String defaultBranch
     ) {
+    }
+
+    public record DeviceFlowStart(
+            String deviceCode,
+            String userCode,
+            String verificationUri,
+            int expiresIn,
+            int interval
+    ) {
+    }
+
+    public record DeviceFlowPollResult(
+            String status,
+            GitHubAccountStatus account,
+            String message
+    ) {
+    }
+
+    public String getEffectiveOauthClientId() {
+        return settingsService.getEffectiveGithubOauthClientId();
+    }
+
+    public DeviceFlowStart startDeviceFlow(String optionalClientId) {
+        String clientId = resolveAndPersistClientId(optionalClientId);
+        if (clientId.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Informe o Client ID do seu GitHub OAuth App (com Device Flow ativado)."
+            );
+        }
+
+        String form = "client_id=" + urlEncode(clientId) + "&scope=" + urlEncode("repo");
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(normalizedOauthBaseUrl() + "/login/device/code"))
+                .timeout(REQUEST_TIMEOUT)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("User-Agent", "DevBuddy")
+                .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                .build();
+
+        HttpResponse<String> response = sendRequest(request, "iniciar login OAuth no GitHub");
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            String details = extractGitHubError(response.body());
+            throw new IllegalArgumentException(
+                    "GitHub retornou HTTP " + response.statusCode() + " ao iniciar Device Flow: " + details
+            );
+        }
+
+        JsonNode json = objectMapper.readTree(response.body());
+        String error = json.path("error").asString("").trim();
+        if (!error.isEmpty()) {
+            String desc = json.path("error_description").asString(error).trim();
+            throw new IllegalArgumentException("Falha ao iniciar Device Flow: " + desc);
+        }
+
+        String deviceCode = json.path("device_code").asString("").trim();
+        String userCode = json.path("user_code").asString("").trim();
+        String verificationUri = json.path("verification_uri").asString("https://github.com/login/device").trim();
+        int expiresIn = json.path("expires_in").asInt(900);
+        int interval = Math.max(2, json.path("interval").asInt(5));
+
+        if (deviceCode.isEmpty() || userCode.isEmpty()) {
+            throw new IllegalArgumentException("Resposta inesperada do GitHub ao iniciar Device Flow.");
+        }
+        return new DeviceFlowStart(deviceCode, userCode, verificationUri, expiresIn, interval);
+    }
+
+    public DeviceFlowPollResult pollDeviceFlow(String deviceCode, String optionalClientId) {
+        String code = deviceCode == null ? "" : deviceCode.trim();
+        if (code.isEmpty()) {
+            throw new IllegalArgumentException("deviceCode não informado.");
+        }
+        String clientId = resolveAndPersistClientId(optionalClientId);
+        if (clientId.isEmpty()) {
+            throw new IllegalArgumentException("Client ID do GitHub OAuth App não configurado.");
+        }
+
+        String form = "client_id=" + urlEncode(clientId)
+                + "&device_code=" + urlEncode(code)
+                + "&grant_type=" + urlEncode("urn:ietf:params:oauth:grant-type:device_code");
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(normalizedOauthBaseUrl() + "/login/oauth/access_token"))
+                .timeout(REQUEST_TIMEOUT)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("User-Agent", "DevBuddy")
+                .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                .build();
+
+        HttpResponse<String> response = sendRequest(request, "consultar autorização OAuth no GitHub");
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            return new DeviceFlowPollResult("error", null, "GitHub retornou HTTP " + response.statusCode());
+        }
+
+        JsonNode json = objectMapper.readTree(response.body());
+        String accessToken = json.path("access_token").asString("").trim();
+        if (!accessToken.isEmpty()) {
+            GitHubAccountStatus account = connect(accessToken);
+            return new DeviceFlowPollResult("connected", account, "Conectado com sucesso!");
+        }
+
+        String error = json.path("error").asString("").trim();
+        String description = json.path("error_description").asString("").trim();
+        return switch (error) {
+            case "authorization_pending" -> new DeviceFlowPollResult("pending", null, "Aguardando autorização no navegador...");
+            case "slow_down" -> new DeviceFlowPollResult("slow_down", null, "Aguardando autorização no navegador...");
+            case "expired_token" -> new DeviceFlowPollResult("expired", null, "Código expirado. Clique em Entrar com GitHub novamente.");
+            case "access_denied" -> new DeviceFlowPollResult("denied", null, "Autorização cancelada no GitHub.");
+            default -> new DeviceFlowPollResult("error", null, description.isEmpty() ? error : description);
+        };
     }
 
     public GitHubAccountStatus getStatus() {
@@ -253,6 +365,27 @@ public class GitHubService {
             return "https://api.github.com";
         }
         return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+    }
+
+    private String normalizedOauthBaseUrl() {
+        String base = properties.getGithub().getOauthBaseUrl();
+        if (base == null || base.isBlank()) {
+            return "https://github.com";
+        }
+        return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+    }
+
+    private String resolveAndPersistClientId(String optionalClientId) {
+        if (optionalClientId != null && !optionalClientId.isBlank()) {
+            String trimmed = optionalClientId.trim();
+            settingsService.updateGithubOauthClientId(trimmed);
+            return trimmed;
+        }
+        return settingsService.getEffectiveGithubOauthClientId();
+    }
+
+    private static String urlEncode(String value) {
+        return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
     }
 
     static String maskToken(String token) {

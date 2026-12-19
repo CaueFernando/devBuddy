@@ -2,6 +2,7 @@ package com.devbuddy.llm;
 
 import com.devbuddy.agent.CancellationToken;
 import com.devbuddy.config.DevBuddyProperties;
+import com.devbuddy.llm.dto.ChatMessage;
 import com.devbuddy.llm.dto.LlmRequest;
 import com.devbuddy.llm.dto.LlmResponse;
 import com.devbuddy.llm.dto.ModelInfo;
@@ -27,6 +28,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -81,7 +83,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         } catch (ConnectException e) {
             throw new LlmClientException(
                     "Não foi possível conectar ao servidor LLM em " + properties.getLlm().getBaseUrl()
-                            + ". Verifique se o Local Server do LM Studio está ativo.",
+                            + ". Verifique se o Ollama / servidor LLM está ativo.",
                     e
             );
         } catch (IOException | InterruptedException e) {
@@ -115,6 +117,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                 .tools(tools)
                 .toolChoice(toolChoice)
                 .temperature(request.getTemperature())
+                .topP(request.getTopP())
                 .maxTokens(request.getMaxTokens())
                 .stream(true)
                 .streamOptions(request.getStreamOptions() != null
@@ -132,10 +135,73 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                     && ex.getMessage().toLowerCase().contains("stream_options")) {
                 log.warn("Server rejected stream_options; retrying without stream_options");
                 payload.setStreamOptions(null);
+                try {
+                    return executeStream(payload, effectiveListener, effectiveCancel, knownToolNames);
+                } catch (LlmClientException retryEx) {
+                    ex = retryEx;
+                }
+            }
+            if ((ex.getStatusCode() == 400 || ex.getStatusCode() == 422 || ex.getStatusCode() == 500)
+                    && hasAnyImages(payload.getMessages())
+                    && isUnsupportedImageError(ex)) {
+                log.warn("Model rejected image inputs (text-only model); retrying without images.");
+                payload.setMessages(stripImagesFromMessages(payload.getMessages()));
                 return executeStream(payload, effectiveListener, effectiveCancel, knownToolNames);
             }
             throw ex;
         }
+    }
+
+    static boolean isUnsupportedImageError(LlmClientException ex) {
+        if (ex == null || ex.getMessage() == null) {
+            return false;
+        }
+        String lower = ex.getMessage().toLowerCase();
+        boolean mentionsVision = lower.contains("image") || lower.contains("vision") || lower.contains("multimodal");
+        boolean mentionsRejection = lower.contains("does not support")
+                || lower.contains("not support")
+                || lower.contains("unsupported")
+                || lower.contains("missing data")
+                || lower.contains("cannot")
+                || lower.contains("invalid")
+                || lower.contains("failed to process")
+                || lower.contains("unable to");
+        return mentionsVision && mentionsRejection;
+    }
+
+    private static boolean hasAnyImages(List<ChatMessage> messages) {
+        if (messages == null) {
+            return false;
+        }
+        for (ChatMessage msg : messages) {
+            if (msg != null && msg.getImages() != null && !msg.getImages().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<ChatMessage> stripImagesFromMessages(List<ChatMessage> messages) {
+        String note = "\n\n[Nota: imagens anexadas foram omitidas porque este modelo é somente texto; siga a descrição do Orquestrador/prompt.]";
+        List<ChatMessage> stripped = new ArrayList<>(messages.size());
+        for (ChatMessage msg : messages) {
+            if (msg == null || msg.getImages() == null || msg.getImages().isEmpty()) {
+                stripped.add(msg);
+                continue;
+            }
+            String content = msg.getContent() == null ? "" : msg.getContent();
+            if (!content.contains("imagens anexadas foram omitidas")) {
+                content = content + note;
+            }
+            stripped.add(ChatMessage.builder()
+                    .role(msg.getRole())
+                    .content(content)
+                    .toolCallId(msg.getToolCallId())
+                    .name(msg.getName())
+                    .toolCalls(msg.getToolCalls())
+                    .build());
+        }
+        return stripped;
     }
 
     private LlmResponse executeStream(
@@ -148,7 +214,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
 
         String baseUrl = normalizedBaseUrl(payload.getBaseUrlOverride());
         String url = baseUrl + "/chat/completions";
-        String bodyJson = objectMapper.writeValueAsString(payload);
+        String bodyJson = serializeOpenAiPayload(payload);
 
         HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
@@ -164,7 +230,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         } catch (ConnectException e) {
             throw new LlmClientException(
                     "Conexão recusada em " + baseUrl
-                            + ". Inicie o Local Server no LM Studio e carregue um modelo.",
+                            + ". Verifique se o Ollama / servidor LLM está ativo e com o modelo disponível.",
                     e
             );
         } catch (IOException | InterruptedException e) {
@@ -188,6 +254,9 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         Map<Integer, ToolCallAccumulator> toolAccumulators = new TreeMap<>();
         String finishReason = null;
         TokenUsage usage = null;
+        int lastReasoningCheckLen = 0;
+        int lastContentCheckLen = 0;
+        boolean loopDetected = false;
 
         try (InputStream stream = response.body();
              BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
@@ -245,12 +314,36 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                 if (reasoningDelta != null && !reasoningDelta.isEmpty()) {
                     reasoningBuilder.append(reasoningDelta);
                     listener.onReasoningDelta(reasoningDelta);
+                    if (reasoningBuilder.length() >= 240
+                            && (reasoningDelta.indexOf('\n') >= 0
+                            || reasoningBuilder.length() - lastReasoningCheckLen >= 120)) {
+                        lastReasoningCheckLen = reasoningBuilder.length();
+                        if (hasRepetitionLoop(reasoningBuilder.toString())) {
+                            log.warn("Repetition loop detected in reasoning stream; aborting stream early for recovery.");
+                            finishReason = "repetition_loop";
+                            loopDetected = true;
+                            closeQuietly(stream);
+                            break;
+                        }
+                    }
                 }
 
                 String contentDelta = extractTextField(delta, "content");
                 if (contentDelta != null && !contentDelta.isEmpty()) {
                     contentBuilder.append(contentDelta);
                     listener.onContentDelta(contentDelta);
+                    if (contentBuilder.length() >= 240
+                            && (contentDelta.indexOf('\n') >= 0
+                            || contentBuilder.length() - lastContentCheckLen >= 120)) {
+                        lastContentCheckLen = contentBuilder.length();
+                        if (hasRepetitionLoop(contentBuilder.toString())) {
+                            log.warn("Repetition loop detected in content stream; aborting stream early for recovery.");
+                            finishReason = "repetition_loop";
+                            loopDetected = true;
+                            closeQuietly(stream);
+                            break;
+                        }
+                    }
                 }
 
                 JsonNode toolCallsDelta = delta.get("tool_calls");
@@ -286,14 +379,42 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                             }
                             if (fnNode.hasNonNull("arguments")) {
                                 acc.arguments.append(fnNode.get("arguments").asString(""));
+                                if (acc.arguments.length() >= 800
+                                        && acc.arguments.length() - acc.lastCheckLen >= 200) {
+                                    acc.lastCheckLen = acc.arguments.length();
+                                    if (hasRepetitionLoop(acc.arguments.toString(), 6, 400)) {
+                                        log.warn("Repetition loop detected in tool_call arguments stream; aborting stream early for recovery.");
+                                        finishReason = "repetition_loop";
+                                        loopDetected = true;
+                                        toolAccumulators.clear();
+                                        closeQuietly(stream);
+                                        break;
+                                    }
+                                }
                             }
                         }
+                    }
+                    if (loopDetected) {
+                        break;
                     }
                 }
             }
         } catch (IOException e) {
-            cancel.throwIfCancelled();
-            throw new LlmClientException("Interrupção durante streaming do servidor LLM: " + e.getMessage(), e);
+            if (!loopDetected) {
+                cancel.throwIfCancelled();
+                throw new LlmClientException("Interrupção durante streaming do servidor LLM: " + e.getMessage(), e);
+            }
+        }
+
+        if (loopDetected) {
+            return LlmResponse.builder()
+                    .content(contentBuilder.toString().trim())
+                    .reasoning(reasoningBuilder.toString().trim())
+                    .toolCalls(List.of())
+                    .fallbackToolCalls(false)
+                    .finishReason("repetition_loop")
+                    .usage(usage)
+                    .build();
         }
 
         List<ToolCall> nativeToolCalls = new ArrayList<>();
@@ -320,6 +441,239 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                 .build();
     }
 
+    private String serializeOpenAiPayload(LlmRequest payload) {
+        Map<String, Object> wire = new LinkedHashMap<>();
+        if (payload.getModel() != null) {
+            wire.put("model", payload.getModel());
+        }
+        List<Map<String, Object>> wireMessages = new ArrayList<>();
+        if (payload.getMessages() != null) {
+            for (ChatMessage msg : payload.getMessages()) {
+                wireMessages.add(toWireMessage(msg));
+            }
+        }
+        wire.put("messages", wireMessages);
+        if (payload.getTools() != null) {
+            wire.put("tools", payload.getTools());
+        }
+        if (payload.getToolChoice() != null) {
+            wire.put("tool_choice", payload.getToolChoice());
+        }
+        if (payload.getTemperature() != null) {
+            wire.put("temperature", payload.getTemperature());
+        }
+        if (payload.getTopP() != null) {
+            wire.put("top_p", payload.getTopP());
+        }
+        if (payload.getMaxTokens() != null) {
+            wire.put("max_tokens", payload.getMaxTokens());
+        }
+        wire.put("stream", payload.isStream());
+        if (payload.getStreamOptions() != null) {
+            wire.put("stream_options", payload.getStreamOptions());
+        }
+        return objectMapper.writeValueAsString(wire);
+    }
+
+    private Map<String, Object> toWireMessage(ChatMessage msg) {
+        Map<String, Object> wire = new LinkedHashMap<>();
+        wire.put("role", msg.getRole());
+
+        boolean hasImages = msg.getImages() != null && !msg.getImages().isEmpty();
+        if (hasImages) {
+            List<Map<String, Object>> parts = new ArrayList<>();
+            if (msg.getContent() != null && !msg.getContent().isBlank()) {
+                parts.add(Map.of("type", "text", "text", msg.getContent()));
+            }
+            for (String imageDataUrl : msg.getImages()) {
+                if (imageDataUrl != null && !imageDataUrl.isBlank()) {
+                    parts.add(Map.of(
+                            "type", "image_url",
+                            "image_url", Map.of("url", imageDataUrl)
+                    ));
+                }
+            }
+            wire.put("content", parts);
+        } else if (msg.getContent() != null) {
+            wire.put("content", msg.getContent());
+        }
+
+        if (msg.getToolCallId() != null) {
+            wire.put("tool_call_id", msg.getToolCallId());
+        }
+        if (msg.getName() != null) {
+            wire.put("name", msg.getName());
+        }
+        if (msg.getToolCalls() != null && !msg.getToolCalls().isEmpty()) {
+            List<ToolCall> sanitizedCalls = new ArrayList<>(msg.getToolCalls().size());
+            for (ToolCall tc : msg.getToolCalls()) {
+                if (tc == null) {
+                    continue;
+                }
+                ToolCall.FunctionCall fn = tc.getFunction();
+                ToolCall.FunctionCall safeFn = fn == null
+                        ? null
+                        : ToolCall.FunctionCall.builder()
+                                .name(fn.getName())
+                                .arguments(sanitizeToolCallArgumentsForWire(fn.getArguments()))
+                                .build();
+                sanitizedCalls.add(ToolCall.builder()
+                        .id(tc.getId())
+                        .type(tc.getType())
+                        .function(safeFn)
+                        .build());
+            }
+            wire.put("tool_calls", sanitizedCalls);
+        }
+        return wire;
+    }
+
+    private String sanitizeToolCallArgumentsForWire(String rawArgs) {
+        if (rawArgs == null || rawArgs.isBlank()) {
+            return "{}";
+        }
+        try {
+            JsonNode node = objectMapper.readTree(rawArgs);
+            if (node != null && node.isObject()) {
+                return rawArgs;
+            }
+        } catch (JacksonException ignored) {
+            // Try local LLM JSON sanitization below.
+        }
+        String sanitized = fallbackParser.sanitizeLocalLlmJson(rawArgs);
+        if (!sanitized.isBlank()) {
+            try {
+                JsonNode node = objectMapper.readTree(sanitized);
+                if (node != null && node.isObject()) {
+                    return sanitized;
+                }
+            } catch (JacksonException ignored) {
+                // Fall back to empty JSON object so Ollama template rendering does not fail with HTTP 500.
+            }
+        }
+        return "{}";
+    }
+
+    /**
+     * Detects severe degenerate repetition loops common in quantized thinking models
+     * (e.g. repeating a 1-4 line reasoning block, log banners such as {@code [INFO] ----...},
+     * or arbitrary periodic substrings/character spam at the tail of the stream).
+     */
+    static boolean hasRepetitionLoop(String text) {
+        return hasRepetitionLoop(text, 4, 240);
+    }
+
+    static boolean hasRepetitionLoop(String text, int minRepeats, int minSpamChars) {
+        if (text == null || text.length() < Math.min(minSpamChars, 240)) {
+            return false;
+        }
+
+        // 1) Check repeating non-blank line cycles (period 1..4 repeated minRepeats times).
+        // Test both startIdx=0 (complete trailing line) and startIdx=1 (skip partial trailing line
+        // when the stream breaks mid-line, e.g. "\n[INFO] " or "\n[INFO] ----").
+        int maxLinesToInspect = minRepeats * 4 + 2;
+        String[] rawLines = text.split("\\r?\\n");
+        List<String> nonBlank = new ArrayList<>(maxLinesToInspect);
+        for (int i = rawLines.length - 1; i >= 0 && nonBlank.size() < maxLinesToInspect; i--) {
+            String trimmed = rawLines[i].trim();
+            if (!trimmed.isEmpty()) {
+                nonBlank.add(trimmed);
+            }
+        }
+        int lineCount = nonBlank.size();
+        for (int startIdx = 0; startIdx <= 1; startIdx++) {
+            for (int period = 1; period <= 4; period++) {
+                int required = startIdx + period * minRepeats;
+                if (lineCount < required) {
+                    continue;
+                }
+                int cycleChars = 0;
+                for (int offset = 0; offset < period; offset++) {
+                    cycleChars += nonBlank.get(startIdx + offset).length();
+                }
+                if (cycleChars < 18) {
+                    continue;
+                }
+                boolean matches = true;
+                for (int rep = 1; rep < minRepeats && matches; rep++) {
+                    for (int offset = 0; offset < period; offset++) {
+                        if (!nonBlank.get(startIdx + offset).equals(nonBlank.get(startIdx + rep * period + offset))) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                }
+                if (matches) {
+                    return true;
+                }
+            }
+        }
+
+        // 2) General trailing periodic substring detector (any period 16..200, phase-invariant).
+        int tailStart = Math.max(0, text.length() - 1400);
+        String tail = text.substring(tailStart);
+        int tailLen = tail.length();
+        int maxPeriod = Math.min(200, tailLen / minRepeats);
+        for (int period = 16; period <= maxPeriod; period++) {
+            if (tail.charAt(tailLen - 1) != tail.charAt(tailLen - 1 - period)) {
+                continue;
+            }
+            boolean matches = true;
+            for (int rep = 1; rep < minRepeats; rep++) {
+                if (!tail.regionMatches(tailLen - (rep + 1) * period, tail, tailLen - period, period)) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) {
+                String unit = tail.substring(tailLen - period);
+                if (!unit.isBlank() && countDistinctNonWhitespace(unit) >= 3) {
+                    return true;
+                }
+            }
+        }
+
+        // 3) Long single-char / tiny-pattern spam detector (period 1..15 covering >= minSpamChars consecutive chars).
+        if (tailLen >= minSpamChars) {
+            int checkStart = tailLen - minSpamChars;
+            for (int period = 1; period <= 15; period++) {
+                if (tail.charAt(tailLen - 1) != tail.charAt(tailLen - 1 - period)) {
+                    continue;
+                }
+                boolean matches = true;
+                boolean hasNonWhitespace = false;
+                for (int i = checkStart; i < tailLen - period; i++) {
+                    char c = tail.charAt(i);
+                    if (c != tail.charAt(i + period)) {
+                        matches = false;
+                        break;
+                    }
+                    if (!Character.isWhitespace(c)) {
+                        hasNonWhitespace = true;
+                    }
+                }
+                if (matches && hasNonWhitespace) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int countDistinctNonWhitespace(String s) {
+        java.util.Set<Character> seen = new java.util.HashSet<>();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!Character.isWhitespace(c)) {
+                seen.add(c);
+                if (seen.size() >= 3) {
+                    return seen.size();
+                }
+            }
+        }
+        return seen.size();
+    }
+
     private String extractTextField(JsonNode node, String field) {
         JsonNode value = node.get(field);
         if (value == null || value.isNull()) {
@@ -344,7 +698,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                 ? override.trim()
                 : properties.getLlm().getBaseUrl();
         if (base == null || base.isBlank()) {
-            return "http://localhost:1234/v1";
+            return "http://localhost:11434/v1";
         }
         return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
     }
@@ -377,6 +731,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         private final StringBuilder name = new StringBuilder();
         private final StringBuilder arguments = new StringBuilder();
         private boolean notifiedStart;
+        private int lastCheckLen;
 
         private ToolCallAccumulator(int index) {
             this.index = index;

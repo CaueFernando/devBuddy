@@ -18,8 +18,27 @@ const state = {
     folderBrowserParent: null,
     folderPickerMode: "workspace",
     returnToNewProjectAfterGithub: false,
+    githubAuthMode: "oauth",
+    githubPollTimerId: null,
+    githubDeviceCode: null,
     focusStartTime: null,
     focusTimerId: null,
+    pendingImages: [],
+    contextWindowTokens: 32768,
+    compactThresholdRatio: 0.75,
+    maxOutputTokens: 8192,
+    maxIterationsPerMilestone: 0,
+    maxAttemptsPerMilestone: 3,
+    orchestratorCheckInInterval: 0,
+    reviewOnlyAtEnd: true,
+    lastPromptTokens: 0,
+    inferenceStats: {
+        orchestratorInferences: 0,
+        coderInferences: 0,
+        orchestratorTokens: 0,
+        coderTokens: 0
+    },
+    inferenceHistory: [],
     toolCardsById: new Map(),
     subagents: new Map()
 };
@@ -44,18 +63,50 @@ const els = {
     webAccessEnabled: document.getElementById("webAccessEnabled"),
     tokenCountText: document.getElementById("tokenCountText"),
     tokenProgressBar: document.getElementById("tokenProgressBar"),
+    contextMeterBtn: document.getElementById("contextMeterBtn"),
+    contextSettingsModal: document.getElementById("contextSettingsModal"),
+    closeContextSettingsBtn: document.getElementById("closeContextSettingsBtn"),
+    cancelContextSettingsBtn: document.getElementById("cancelContextSettingsBtn"),
+    saveContextSettingsBtn: document.getElementById("saveContextSettingsBtn"),
+    contextPresets: document.getElementById("contextPresets"),
+    contextWindowInput: document.getElementById("contextWindowInput"),
+    compactRatioSelect: document.getElementById("compactRatioSelect"),
+    maxOutputTokensInput: document.getElementById("maxOutputTokensInput"),
+    iterationPresets: document.getElementById("iterationPresets"),
+    maxIterationsMilestoneInput: document.getElementById("maxIterationsMilestoneInput"),
+    orchestratorCheckInSelect: document.getElementById("orchestratorCheckInSelect"),
+    maxAttemptsMilestoneInput: document.getElementById("maxAttemptsMilestoneInput"),
+    reviewScopeSelect: document.getElementById("reviewScopeSelect"),
+    contextSettingsError: document.getElementById("contextSettingsError"),
     newSessionBtn: document.getElementById("newSessionBtn"),
+    sidebarNewProjectBtn: document.getElementById("sidebarNewProjectBtn"),
     sessionList: document.getElementById("sessionList"),
     sessionStatusPill: document.getElementById("sessionStatusPill"),
     planProgressBadge: document.getElementById("planProgressBadge"),
     planList: document.getElementById("planList"),
     resumeGoalBtn: document.getElementById("resumeGoalBtn"),
+    inferenceTotalBadge: document.getElementById("inferenceTotalBadge"),
+    orchestratorInferenceCount: document.getElementById("orchestratorInferenceCount"),
+    orchestratorInferenceMeta: document.getElementById("orchestratorInferenceMeta"),
+    coderInferenceCount: document.getElementById("coderInferenceCount"),
+    coderInferenceMeta: document.getElementById("coderInferenceMeta"),
+    orchestratorRatioBar: document.getElementById("orchestratorRatioBar"),
+    coderRatioBar: document.getElementById("coderRatioBar"),
+    inferenceHistoryList: document.getElementById("inferenceHistoryList"),
     subagentList: document.getElementById("subagentList"),
     timeline: document.getElementById("timeline"),
+    scrollBottomBtn: document.getElementById("scrollBottomBtn"),
     promptInput: document.getElementById("promptInput"),
     compactBtn: document.getElementById("compactBtn"),
     stopBtn: document.getElementById("stopBtn"),
     sendBtn: document.getElementById("sendBtn"),
+    composerCard: document.getElementById("composerCard"),
+    attachImageBtn: document.getElementById("attachImageBtn"),
+    imageFileInput: document.getElementById("imageFileInput"),
+    imagePreviewStrip: document.getElementById("imagePreviewStrip"),
+    imageLightbox: document.getElementById("imageLightbox"),
+    lightboxImg: document.getElementById("lightboxImg"),
+    closeLightboxBtn: document.getElementById("closeLightboxBtn"),
     liveFocusBar: document.getElementById("liveFocusBar"),
     focusCategoryBadge: document.getElementById("focusCategoryBadge"),
     focusDetailText: document.getElementById("focusDetailText"),
@@ -76,12 +127,15 @@ const els = {
     closeNewProjectModalBtn: document.getElementById("closeNewProjectModalBtn"),
     cancelNewProjectBtn: document.getElementById("cancelNewProjectBtn"),
     confirmNewProjectBtn: document.getElementById("confirmNewProjectBtn"),
+    newProjectFooter: document.getElementById("newProjectFooter"),
+    tabNewProjectBtn: document.getElementById("tabNewProjectBtn"),
+    tabOpenFolderBtn: document.getElementById("tabOpenFolderBtn"),
+    tabNewProjectPanel: document.getElementById("tabNewProjectPanel"),
+    tabOpenFolderPanel: document.getElementById("tabOpenFolderPanel"),
+    openFolderFromProjectModalBtn: document.getElementById("openFolderFromProjectModalBtn"),
     projectNameInput: document.getElementById("projectNameInput"),
     projectParentInput: document.getElementById("projectParentInput"),
     browseProjectParentBtn: document.getElementById("browseProjectParentBtn"),
-    projectFullPathPreview: document.getElementById("projectFullPathPreview"),
-    projectDescInput: document.getElementById("projectDescInput"),
-    projectInitGit: document.getElementById("projectInitGit"),
     projectGithubConnectedPanel: document.getElementById("projectGithubConnectedPanel"),
     projectGithubDisconnectedPanel: document.getElementById("projectGithubDisconnectedPanel"),
     projectCreateGithub: document.getElementById("projectCreateGithub"),
@@ -92,7 +146,18 @@ const els = {
     githubModal: document.getElementById("githubModal"),
     closeGithubModalBtn: document.getElementById("closeGithubModalBtn"),
     cancelGithubBtn: document.getElementById("cancelGithubBtn"),
+    startGithubOauthBtn: document.getElementById("startGithubOauthBtn"),
     confirmGithubConnectBtn: document.getElementById("confirmGithubConnectBtn"),
+    tabGithubOauthBtn: document.getElementById("tabGithubOauthBtn"),
+    tabGithubTokenBtn: document.getElementById("tabGithubTokenBtn"),
+    tabGithubOauthPanel: document.getElementById("tabGithubOauthPanel"),
+    tabGithubTokenPanel: document.getElementById("tabGithubTokenPanel"),
+    githubOauthClientIdInput: document.getElementById("githubOauthClientIdInput"),
+    githubDeviceCodePanel: document.getElementById("githubDeviceCodePanel"),
+    githubUserCode: document.getElementById("githubUserCode"),
+    copyGithubUserCodeBtn: document.getElementById("copyGithubUserCodeBtn"),
+    githubDeviceVerifyLink: document.getElementById("githubDeviceVerifyLink"),
+    githubDeviceStatus: document.getElementById("githubDeviceStatus"),
     githubConnectedView: document.getElementById("githubConnectedView"),
     githubDisconnectedView: document.getElementById("githubDisconnectedView"),
     githubConnectedName: document.getElementById("githubConnectedName"),
@@ -127,6 +192,7 @@ async function api(url, options = {}) {
 
 async function init() {
     bindEvents();
+    syncTogglePills();
     await loadSystemStatus();
     await loadSessions();
     if (state.sessions.length === 0) {
@@ -150,16 +216,58 @@ function bindEvents() {
             sendPrompt();
         }
     });
+    els.promptInput.addEventListener("input", autoResizePromptInput);
+    els.promptInput.addEventListener("paste", handlePromptPaste);
 
-    const syncSessionConfig = () => patchActiveSession({
-        model: els.modelSelect.value,
-        plannerModel: els.plannerModelSelect.value,
-        workspacePath: state.currentWorkspacePath,
-        mode: els.modeSelect.value,
-        autoApproveWrites: els.autoApproveWrites.checked,
-        autoApproveCommands: els.autoApproveCommands.checked,
-        webAccessEnabled: els.webAccessEnabled.checked
+    els.attachImageBtn.addEventListener("click", () => els.imageFileInput.click());
+    els.imageFileInput.addEventListener("change", (e) => {
+        if (e.target.files?.length) {
+            addImageFiles(e.target.files);
+        }
+        e.target.value = "";
     });
+
+    els.composerCard.addEventListener("dragover", (e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            els.composerCard.classList.add("drag-over");
+        }
+    });
+    els.composerCard.addEventListener("dragleave", (e) => {
+        if (!els.composerCard.contains(e.relatedTarget)) {
+            els.composerCard.classList.remove("drag-over");
+        }
+    });
+    els.composerCard.addEventListener("drop", (e) => {
+        els.composerCard.classList.remove("drag-over");
+        if (e.dataTransfer?.files?.length) {
+            const imageFiles = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith("image/"));
+            if (imageFiles.length > 0) {
+                e.preventDefault();
+                addImageFiles(imageFiles);
+            }
+        }
+    });
+
+    els.closeLightboxBtn.addEventListener("click", closeLightbox);
+    els.imageLightbox.addEventListener("click", (e) => {
+        if (e.target === els.imageLightbox) {
+            closeLightbox();
+        }
+    });
+
+    const syncSessionConfig = () => {
+        syncTogglePills();
+        patchActiveSession({
+            model: els.modelSelect.value,
+            plannerModel: els.plannerModelSelect.value,
+            workspacePath: state.currentWorkspacePath,
+            mode: els.modeSelect.value,
+            autoApproveWrites: els.autoApproveWrites.checked,
+            autoApproveCommands: els.autoApproveCommands.checked,
+            webAccessEnabled: els.webAccessEnabled.checked
+        });
+    };
 
     els.modelSelect.addEventListener("change", syncSessionConfig);
     els.plannerModelSelect.addEventListener("change", syncSessionConfig);
@@ -175,6 +283,12 @@ function bindEvents() {
     if (els.welcomeNewProjectBtn) els.welcomeNewProjectBtn.addEventListener("click", openNewProjectModal);
     if (els.welcomeOpenFolderBtn) els.welcomeOpenFolderBtn.addEventListener("click", () => openFolderPicker("workspace"));
     if (els.welcomeGithubBtn) els.welcomeGithubBtn.addEventListener("click", () => openGitHubModal(false));
+    if (els.sidebarNewProjectBtn) els.sidebarNewProjectBtn.addEventListener("click", openNewProjectModal);
+
+    els.timeline.addEventListener("scroll", updateScrollBottomButton);
+    els.scrollBottomBtn.addEventListener("click", () => {
+        els.timeline.scrollTo({ top: els.timeline.scrollHeight, behavior: "smooth" });
+    });
 
     els.chooseWorkspaceBtn.addEventListener("click", () => openFolderPicker("workspace"));
     els.closeFolderModalBtn.addEventListener("click", closeFolderPicker);
@@ -198,11 +312,15 @@ function bindEvents() {
         }
     });
 
+    els.tabNewProjectBtn.addEventListener("click", () => setProjectModalTab("new"));
+    els.tabOpenFolderBtn.addEventListener("click", () => setProjectModalTab("open"));
+    els.openFolderFromProjectModalBtn.addEventListener("click", () => {
+        closeNewProjectModal();
+        openFolderPicker("workspace");
+    });
     els.closeNewProjectModalBtn.addEventListener("click", closeNewProjectModal);
     els.cancelNewProjectBtn.addEventListener("click", closeNewProjectModal);
     els.confirmNewProjectBtn.addEventListener("click", submitNewProject);
-    els.projectNameInput.addEventListener("input", updateProjectPathPreview);
-    els.projectParentInput.addEventListener("input", updateProjectPathPreview);
     els.projectNameInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
             e.preventDefault();
@@ -220,6 +338,10 @@ function bindEvents() {
         }
     });
 
+    els.tabGithubOauthBtn.addEventListener("click", () => setGithubAuthTab("oauth"));
+    els.tabGithubTokenBtn.addEventListener("click", () => setGithubAuthTab("token"));
+    els.startGithubOauthBtn.addEventListener("click", startGithubDeviceFlow);
+    els.copyGithubUserCodeBtn.addEventListener("click", copyGithubUserCode);
     els.closeGithubModalBtn.addEventListener("click", closeGitHubModal);
     els.cancelGithubBtn.addEventListener("click", closeGitHubModal);
     els.confirmGithubConnectBtn.addEventListener("click", connectGitHub);
@@ -230,16 +352,52 @@ function bindEvents() {
             connectGitHub();
         }
     });
+    els.githubOauthClientIdInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            startGithubDeviceFlow();
+        }
+    });
     els.githubModal.addEventListener("click", (e) => {
         if (e.target === els.githubModal) {
             closeGitHubModal();
         }
     });
 
+    els.contextMeterBtn.addEventListener("click", openContextSettingsModal);
+    els.closeContextSettingsBtn.addEventListener("click", closeContextSettingsModal);
+    els.cancelContextSettingsBtn.addEventListener("click", closeContextSettingsModal);
+    els.saveContextSettingsBtn.addEventListener("click", saveContextSettings);
+    els.contextWindowInput.addEventListener("input", syncContextPresetChips);
+    els.contextPresets.querySelectorAll(".preset-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+            els.contextWindowInput.value = chip.dataset.ctx;
+            syncContextPresetChips();
+        });
+    });
+    if (els.maxIterationsMilestoneInput && els.iterationPresets) {
+        els.maxIterationsMilestoneInput.addEventListener("input", syncIterationPresetChips);
+        els.iterationPresets.querySelectorAll(".preset-chip").forEach((chip) => {
+            chip.addEventListener("click", () => {
+                els.maxIterationsMilestoneInput.value = chip.dataset.iter;
+                syncIterationPresetChips();
+            });
+        });
+    }
+    els.contextSettingsModal.addEventListener("click", (e) => {
+        if (e.target === els.contextSettingsModal) {
+            closeContextSettingsModal();
+        }
+    });
+
     document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-            if (!els.folderModal.classList.contains("hidden")) {
+            if (!els.imageLightbox.classList.contains("hidden")) {
+                closeLightbox();
+            } else if (!els.folderModal.classList.contains("hidden")) {
                 closeFolderPicker();
+            } else if (!els.contextSettingsModal.classList.contains("hidden")) {
+                closeContextSettingsModal();
             } else if (!els.githubModal.classList.contains("hidden")) {
                 closeGitHubModal();
             } else if (!els.newProjectModal.classList.contains("hidden")) {
@@ -253,15 +411,16 @@ async function loadSystemStatus() {
     try {
         const status = await api("/api/system/status");
         state.systemStatus = status;
-        if (status.lmStudioOnline) {
+        const runtime = status.runtimeName || "Ollama";
+        if (status.llmOnline ?? status.lmStudioOnline) {
             els.llmStatusBadge.classList.remove("offline");
             els.llmStatusBadge.classList.add("online");
             const count = (status.models || []).length;
-            els.llmStatusText.textContent = `LM Studio Online (${count} modelo${count === 1 ? "" : "s"})`;
+            els.llmStatusText.textContent = `${runtime} Online (${count} modelo${count === 1 ? "" : "s"})`;
         } else {
             els.llmStatusBadge.classList.remove("online");
             els.llmStatusBadge.classList.add("offline");
-            els.llmStatusText.textContent = "LM Studio Offline";
+            els.llmStatusText.textContent = `${runtime} Offline`;
         }
 
         const currentSelection = els.modelSelect.value;
@@ -291,6 +450,28 @@ async function loadSystemStatus() {
         if (status.projectsRoot) {
             state.projectsRoot = status.projectsRoot;
         }
+        if (status.contextWindowTokens) {
+            state.contextWindowTokens = status.contextWindowTokens;
+        }
+        if (status.compactThresholdRatio) {
+            state.compactThresholdRatio = status.compactThresholdRatio;
+        }
+        if (status.maxOutputTokens) {
+            state.maxOutputTokens = status.maxOutputTokens;
+        }
+        if (status.maxIterationsPerMilestone !== undefined) {
+            state.maxIterationsPerMilestone = status.maxIterationsPerMilestone;
+        }
+        if (status.maxAttemptsPerMilestone !== undefined) {
+            state.maxAttemptsPerMilestone = status.maxAttemptsPerMilestone;
+        }
+        if (status.orchestratorCheckInInterval !== undefined) {
+            state.orchestratorCheckInInterval = status.orchestratorCheckInInterval;
+        }
+        if (status.reviewOnlyAtEnd !== undefined) {
+            state.reviewOnlyAtEnd = !!status.reviewOnlyAtEnd;
+        }
+        updateTokenMeter(state.lastPromptTokens, state.contextWindowTokens);
         if (status.github) {
             applyGitHubStatus(status.github);
         }
@@ -374,6 +555,7 @@ async function selectSession(id) {
     resetStreamingBuffers();
     state.toolCardsById.clear();
     state.subagents.clear();
+    state.inferenceHistory = [];
     renderSubagents();
     renderSessionList();
 
@@ -439,13 +621,21 @@ function applySessionSummary(s) {
     } else {
         els.plannerModelSelect.value = "";
     }
-    els.modeSelect.value = s.mode || "PLAN_AND_EXECUTE";
+    els.modeSelect.value = s.mode === "DIRECT" ? "DIRECT" : "AUTONOMOUS_GOAL";
     els.autoApproveWrites.checked = !!s.autoApproveWrites;
     els.autoApproveCommands.checked = !!s.autoApproveCommands;
     els.webAccessEnabled.checked = s.webAccessEnabled !== false;
+    syncTogglePills();
 
     updateStatusUI(s.status || "IDLE");
     updateTokenMeter(s.lastPromptTokens || 0, s.contextWindowTokens || 32768);
+    state.inferenceStats = {
+        orchestratorInferences: Math.max(0, s.orchestratorInferences || 0),
+        coderInferences: Math.max(0, s.coderInferences || 0),
+        orchestratorTokens: Math.max(0, s.orchestratorTokens || 0),
+        coderTokens: Math.max(0, s.coderTokens || 0)
+    };
+    renderInferencePanel();
     if (s.goalState !== undefined) {
         state.activeGoalState = s.goalState;
     }
@@ -478,19 +668,151 @@ function updateStatusUI(status) {
     const busy = normalized === "RUNNING" || normalized === "WAITING_APPROVAL";
     els.sendBtn.disabled = busy;
     els.stopBtn.disabled = !busy;
+    els.stopBtn.classList.toggle("hidden", !busy);
+    els.sendBtn.classList.toggle("hidden", busy);
     els.compactBtn.disabled = busy;
 }
 
 function updateTokenMeter(promptTokens, contextWindow) {
-    const maxCtx = Math.max(1, contextWindow);
-    const pct = Math.min(100, Math.round((promptTokens / maxCtx) * 100));
-    els.tokenCountText.textContent = `${promptTokens.toLocaleString("pt-BR")} / ${maxCtx.toLocaleString("pt-BR")}`;
+    state.lastPromptTokens = Math.max(0, promptTokens || 0);
+    const maxCtx = Math.max(1, contextWindow || state.contextWindowTokens || 32768);
+    state.contextWindowTokens = maxCtx;
+    const pct = Math.min(100, Math.round((state.lastPromptTokens / maxCtx) * 100));
+    els.tokenCountText.textContent = `${state.lastPromptTokens.toLocaleString("pt-BR")} / ${maxCtx.toLocaleString("pt-BR")}`;
     els.tokenProgressBar.style.width = `${pct}%`;
     els.tokenProgressBar.classList.remove("warn", "high");
     if (pct >= 80) {
         els.tokenProgressBar.classList.add("high");
     } else if (pct >= 60) {
         els.tokenProgressBar.classList.add("warn");
+    }
+}
+
+/* ---------- Context Settings Modal ---------- */
+
+async function openContextSettingsModal() {
+    els.contextSettingsError.classList.add("hidden");
+    try {
+        const cfg = await api("/api/system/settings");
+        state.contextWindowTokens = cfg.contextWindowTokens || state.contextWindowTokens;
+        state.compactThresholdRatio = cfg.compactThresholdRatio || state.compactThresholdRatio;
+        state.maxOutputTokens = cfg.maxOutputTokens || state.maxOutputTokens;
+        if (cfg.maxIterationsPerMilestone !== undefined) {
+            state.maxIterationsPerMilestone = cfg.maxIterationsPerMilestone;
+        }
+        if (cfg.maxAttemptsPerMilestone !== undefined) {
+            state.maxAttemptsPerMilestone = cfg.maxAttemptsPerMilestone;
+        }
+        if (cfg.orchestratorCheckInInterval !== undefined) {
+            state.orchestratorCheckInInterval = cfg.orchestratorCheckInInterval;
+        }
+        if (cfg.reviewOnlyAtEnd !== undefined) {
+            state.reviewOnlyAtEnd = !!cfg.reviewOnlyAtEnd;
+        }
+    } catch {
+        // Fallback to cached values.
+    }
+    els.contextWindowInput.value = state.contextWindowTokens;
+    els.compactRatioSelect.value = String(state.compactThresholdRatio);
+    if (!els.compactRatioSelect.value) {
+        els.compactRatioSelect.value = "0.75";
+    }
+    els.maxOutputTokensInput.value = state.maxOutputTokens;
+    if (els.maxIterationsMilestoneInput) {
+        els.maxIterationsMilestoneInput.value = state.maxIterationsPerMilestone ?? 0;
+    }
+    if (els.maxAttemptsMilestoneInput) {
+        els.maxAttemptsMilestoneInput.value = state.maxAttemptsPerMilestone ?? 3;
+    }
+    if (els.orchestratorCheckInSelect) {
+        els.orchestratorCheckInSelect.value = String(state.orchestratorCheckInInterval ?? 0);
+        if (!els.orchestratorCheckInSelect.value) {
+            els.orchestratorCheckInSelect.value = "0";
+        }
+    }
+    if (els.reviewScopeSelect) {
+        els.reviewScopeSelect.value = state.reviewOnlyAtEnd !== false ? "true" : "false";
+    }
+    syncContextPresetChips();
+    syncIterationPresetChips();
+    els.contextSettingsModal.classList.remove("hidden");
+}
+
+function closeContextSettingsModal() {
+    els.contextSettingsModal.classList.add("hidden");
+}
+
+function syncContextPresetChips() {
+    const val = String(els.contextWindowInput.value || "").trim();
+    els.contextPresets.querySelectorAll(".preset-chip").forEach((chip) => {
+        chip.classList.toggle("active", chip.dataset.ctx === val);
+    });
+}
+
+function syncIterationPresetChips() {
+    if (!els.iterationPresets || !els.maxIterationsMilestoneInput) return;
+    const val = String(els.maxIterationsMilestoneInput.value || "").trim();
+    els.iterationPresets.querySelectorAll(".preset-chip").forEach((chip) => {
+        chip.classList.toggle("active", chip.dataset.iter === val);
+    });
+}
+
+async function saveContextSettings() {
+    els.contextSettingsError.classList.add("hidden");
+    const contextWindowTokens = parseInt(els.contextWindowInput.value, 10);
+    const compactThresholdRatio = parseFloat(els.compactRatioSelect.value);
+    const maxOutputTokens = parseInt(els.maxOutputTokensInput.value, 10);
+    const maxIterationsPerMilestone = els.maxIterationsMilestoneInput
+        ? parseInt(els.maxIterationsMilestoneInput.value, 10)
+        : undefined;
+    const maxAttemptsPerMilestone = els.maxAttemptsMilestoneInput
+        ? parseInt(els.maxAttemptsMilestoneInput.value, 10)
+        : undefined;
+    const orchestratorCheckInInterval = els.orchestratorCheckInSelect
+        ? parseInt(els.orchestratorCheckInSelect.value, 10)
+        : undefined;
+    const reviewOnlyAtEnd = els.reviewScopeSelect
+        ? els.reviewScopeSelect.value === "true"
+        : undefined;
+
+    els.saveContextSettingsBtn.disabled = true;
+    try {
+        const updated = await api("/api/system/settings", {
+            method: "PATCH",
+            body: JSON.stringify({
+                contextWindowTokens,
+                compactThresholdRatio,
+                maxOutputTokens,
+                maxIterationsPerMilestone,
+                maxAttemptsPerMilestone,
+                orchestratorCheckInInterval,
+                reviewOnlyAtEnd
+            })
+        });
+        state.contextWindowTokens = updated.contextWindowTokens;
+        state.compactThresholdRatio = updated.compactThresholdRatio;
+        state.maxOutputTokens = updated.maxOutputTokens;
+        state.maxIterationsPerMilestone = updated.maxIterationsPerMilestone;
+        state.maxAttemptsPerMilestone = updated.maxAttemptsPerMilestone;
+        state.orchestratorCheckInInterval = updated.orchestratorCheckInInterval;
+        state.reviewOnlyAtEnd = !!updated.reviewOnlyAtEnd;
+        updateTokenMeter(state.lastPromptTokens, state.contextWindowTokens);
+        closeContextSettingsModal();
+        const iterLabel = updated.maxIterationsPerMilestone <= 0
+            ? "∞ (ilimitado)"
+            : `${updated.maxIterationsPerMilestone} iterações`;
+        const checkInLabel = updated.orchestratorCheckInInterval <= 0
+            ? "check-in desativado"
+            : `check-in a cada ${updated.orchestratorCheckInInterval} it.`;
+        appendNotice(
+            "info",
+            `Configurações salvas: ${updated.contextWindowTokens.toLocaleString("pt-BR")} tokens (${Math.round(updated.compactThresholdRatio * 100)}%), marco em ${iterLabel}, ${checkInLabel}.`
+        );
+    } catch (err) {
+        els.contextSettingsError.textContent = err.message;
+        els.contextSettingsError.classList.remove("hidden");
+    } finally {
+        els.saveContextSettingsBtn.disabled = false;
     }
 }
 
@@ -584,11 +906,13 @@ function connectEventStream(sessionId) {
         "tool_finished",
         "plan_updated",
         "goal_updated",
+        "goal_replanned",
         "goal_rollback",
         "approval_required",
         "approval_resolved",
         "subagent_started",
         "subagent_finished",
+        "inference_metrics",
         "token_usage",
         "context_compacted",
         "circuit_breaker",
@@ -634,21 +958,147 @@ function connectEventStream(sessionId) {
 
 async function sendPrompt() {
     const text = els.promptInput.value.trim();
-    if (!text || !state.activeSessionId) return;
+    const images = state.pendingImages.map(i => i.dataUrl);
+    if ((!text && images.length === 0) || !state.activeSessionId) return;
 
     els.promptInput.value = "";
+    autoResizePromptInput();
+    state.pendingImages = [];
+    renderImagePreviewStrip();
+
     const welcome = els.timeline.querySelector(".welcome-card");
     if (welcome) welcome.remove();
 
     try {
         await api(`/api/sessions/${state.activeSessionId}/messages`, {
             method: "POST",
-            body: JSON.stringify({ message: text })
+            body: JSON.stringify({ message: text, images })
         });
         await loadSessions();
     } catch (err) {
         appendNotice("error", "Erro ao enviar mensagem: " + err.message);
     }
+}
+
+function syncTogglePills() {
+    for (const input of [els.autoApproveWrites, els.autoApproveCommands, els.webAccessEnabled]) {
+        const label = input?.closest(".toggle-pill");
+        if (label) {
+            label.classList.toggle("active", !!input.checked);
+        }
+    }
+}
+
+function autoResizePromptInput() {
+    els.promptInput.style.height = "auto";
+    els.promptInput.style.height = Math.min(180, Math.max(44, els.promptInput.scrollHeight)) + "px";
+}
+
+function handlePromptPaste(e) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imageFiles = [];
+    for (const item of items) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) imageFiles.push(file);
+        }
+    }
+    if (imageFiles.length > 0) {
+        e.preventDefault();
+        addImageFiles(imageFiles);
+    }
+}
+
+async function addImageFiles(fileList) {
+    const maxImages = 4;
+    const files = Array.from(fileList).filter(f => f.type.startsWith("image/"));
+    for (const file of files) {
+        if (state.pendingImages.length >= maxImages) {
+            appendNotice("warn", `Limite de ${maxImages} imagens por mensagem atingido.`);
+            break;
+        }
+        try {
+            const dataUrl = await processImageFile(file);
+            state.pendingImages.push({ name: file.name || "imagem", dataUrl });
+        } catch (err) {
+            appendNotice("error", `Não foi possível anexar imagem: ${err.message}`);
+        }
+    }
+    renderImagePreviewStrip();
+}
+
+function processImageFile(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("falha ao ler arquivo"));
+        reader.onload = () => {
+            const originalUrl = String(reader.result || "");
+            const img = new Image();
+            img.onerror = () => reject(new Error("formato de imagem inválido"));
+            img.onload = () => {
+                const maxDim = 1600;
+                const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+                if (scale === 1 && originalUrl.length <= 1_600_000) {
+                    resolve(originalUrl);
+                    return;
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = Math.max(1, Math.round(img.width * scale));
+                canvas.height = Math.max(1, Math.round(img.height * scale));
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                const mime = file.type === "image/png" && originalUrl.length <= 1_600_000
+                    ? "image/png"
+                    : "image/jpeg";
+                resolve(canvas.toDataURL(mime, 0.88));
+            };
+            img.src = originalUrl;
+        };
+        reader.readAsDataURL(file);
+    });
+}
+
+function renderImagePreviewStrip() {
+    els.imagePreviewStrip.innerHTML = "";
+    if (state.pendingImages.length === 0) {
+        els.imagePreviewStrip.classList.add("hidden");
+        return;
+    }
+    els.imagePreviewStrip.classList.remove("hidden");
+    state.pendingImages.forEach((item, idx) => {
+        const chip = document.createElement("div");
+        chip.className = "image-thumb-chip";
+        const img = document.createElement("img");
+        img.src = item.dataUrl;
+        img.alt = item.name;
+        img.addEventListener("click", () => openLightbox(item.dataUrl));
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "image-thumb-remove";
+        removeBtn.title = "Remover imagem";
+        removeBtn.textContent = "×";
+        removeBtn.addEventListener("click", () => {
+            state.pendingImages.splice(idx, 1);
+            renderImagePreviewStrip();
+        });
+
+        chip.appendChild(img);
+        chip.appendChild(removeBtn);
+        els.imagePreviewStrip.appendChild(chip);
+    });
+}
+
+function openLightbox(src) {
+    if (!src) return;
+    els.lightboxImg.src = src;
+    els.imageLightbox.classList.remove("hidden");
+}
+
+function closeLightbox() {
+    els.imageLightbox.classList.add("hidden");
+    els.lightboxImg.src = "";
 }
 
 async function cancelActiveRun() {
@@ -682,15 +1132,15 @@ function handleAgentEvent(ev, isReplay) {
 
         case "user_message":
             flushActiveTypewriter();
-            appendMessageCard("user", "Você", d.content || "", false);
+            appendMessageCard("user", "Você", d.content || "", false, d.images || []);
             break;
 
         case "reasoning_delta":
-            appendReasoningDelta(agentPrefix, d.delta || "");
+            appendReasoningDelta(resolveActorMeta(ev.agentName, d), d.delta || "");
             break;
 
         case "reasoning_done":
-            finalizeReasoning(agentPrefix, d.reasoning || "");
+            finalizeReasoning(resolveActorMeta(ev.agentName, d), d.reasoning || "");
             break;
 
         case "operation_status":
@@ -711,12 +1161,12 @@ function handleAgentEvent(ev, isReplay) {
             break;
 
         case "content_delta":
-            appendAssistantDelta(agentPrefix, d.delta || "");
+            appendAssistantDelta(resolveActorMeta(ev.agentName, d), d.delta || "");
             break;
 
         case "assistant_done":
             clearGenerationProgress();
-            finalizeAssistantMessage(agentPrefix, d.content || "", isReplay);
+            finalizeAssistantMessage(resolveActorMeta(ev.agentName, d), d.content || "", isReplay);
             break;
 
         case "tool_started":
@@ -737,6 +1187,15 @@ function handleAgentEvent(ev, isReplay) {
             state.activeGoalState = d.goalState || null;
             updateResumeGoalButton(els.sessionStatusPill.textContent);
             break;
+
+        case "goal_replanned": {
+            const reason = d.reason || "Ajuste arquitetural";
+            const rem = Number(d.remainingCount);
+            const suffix = Number.isFinite(rem) ? ` (${rem} marco(s) pendente(s))` : "";
+            const currentNote = d.updatedCurrent ? " (marco atual atualizado)" : "";
+            appendNotice("info", `🧭 Orquestrador ajustou o plano${currentNote}: ${reason}${suffix}`);
+            break;
+        }
 
         case "goal_rollback":
             appendNotice("warn", `↩️ Rollback automático do marco "${d.milestoneTitle}" para o commit ${d.commitHash}: ${d.reason}`);
@@ -763,6 +1222,10 @@ function handleAgentEvent(ev, isReplay) {
                 renderSubagents();
             }
             appendNotice("info", `Subagente ${ev.agentName} concluiu.`);
+            break;
+
+        case "inference_metrics":
+            recordInferenceEvent(ev, d, isReplay);
             break;
 
         case "token_usage":
@@ -858,7 +1321,10 @@ function updateLiveFocusBar(agentPrefix, d) {
     els.focusCategoryBadge.className = `tool-category-pill ${catClass}`;
     els.focusCategoryBadge.textContent = `${d.icon || "⚙️"} ${d.categoryLabel || d.category || "Operação"}`;
     els.focusDetailText.textContent = `${agentPrefix}${d.detail || "Processando..."}`;
-    els.focusIterationText.textContent = `${d.iteration || 1}/${d.maxIterations || 25}`;
+    const maxIter = Number(d.maxIterations);
+    els.focusIterationText.textContent = (!maxIter || maxIter <= 0)
+        ? `${d.iteration || 1}/∞`
+        : `${d.iteration || 1}/${maxIter}`;
     refreshFocusElapsed();
     els.liveFocusBar.classList.remove("hidden");
 }
@@ -956,13 +1422,17 @@ async function createNewFolder() {
     }
 }
 
+function updateScrollBottomButton() {
+    const distanceFromBottom = els.timeline.scrollHeight - els.timeline.scrollTop - els.timeline.clientHeight;
+    els.scrollBottomBtn.classList.toggle("hidden", distanceFromBottom < 120);
+}
+
 async function confirmSelectedFolder() {
     if (!state.folderBrowserPath) return;
     const selected = state.folderBrowserPath;
     closeFolderPicker();
     if (state.folderPickerMode === "project-parent") {
         els.projectParentInput.value = selected;
-        updateProjectPathPreview();
         return;
     }
     state.currentWorkspacePath = selected;
@@ -970,32 +1440,42 @@ async function confirmSelectedFolder() {
     await patchActiveSession({ workspacePath: state.currentWorkspacePath });
 }
 
-/* ---------- New Project Modal ---------- */
+/* ---------- New Project Modal (Compact Antigravity-style) ---------- */
+
+function setProjectModalTab(tab) {
+    const isNew = tab === "new";
+    els.tabNewProjectBtn.classList.toggle("active", isNew);
+    els.tabNewProjectBtn.setAttribute("aria-selected", String(isNew));
+    els.tabOpenFolderBtn.classList.toggle("active", !isNew);
+    els.tabOpenFolderBtn.setAttribute("aria-selected", String(!isNew));
+    els.tabNewProjectPanel.classList.toggle("hidden", !isNew);
+    els.tabOpenFolderPanel.classList.toggle("hidden", isNew);
+    els.newProjectFooter.classList.toggle("hidden", !isNew);
+    els.newProjectError.classList.add("hidden");
+}
 
 async function openNewProjectModal() {
     els.newProjectError.classList.add("hidden");
     els.projectNameInput.value = "";
-    els.projectDescInput.value = "";
-    els.projectInitGit.checked = true;
+    setProjectModalTab("new");
 
     try {
         const defaults = await api("/api/projects/defaults");
         if (defaults.projectsRoot) {
             state.projectsRoot = defaults.projectsRoot;
+            els.projectParentInput.value = defaults.projectsRoot;
         }
         if (defaults.github) {
             applyGitHubStatus(defaults.github);
         }
         els.projectGithubVisibility.value = defaults.github?.defaultPrivate === false ? "public" : "private";
     } catch {
-        // Fallback to cached state.
+        if (!els.projectParentInput.value.trim()) {
+            els.projectParentInput.value = state.projectsRoot || "";
+        }
     }
 
-    if (!els.projectParentInput.value.trim()) {
-        els.projectParentInput.value = state.projectsRoot || "";
-    }
     syncNewProjectGithubPanel();
-    updateProjectPathPreview();
     els.newProjectModal.classList.remove("hidden");
     els.projectNameInput.focus();
 }
@@ -1015,22 +1495,9 @@ function syncNewProjectGithubPanel() {
     }
 }
 
-function updateProjectPathPreview() {
-    const parent = els.projectParentInput.value.trim().replace(/[\\/]+$/, "");
-    const name = els.projectNameInput.value.trim();
-    if (!parent && !name) {
-        els.projectFullPathPreview.textContent = "Caminho: —";
-        return;
-    }
-    const sep = parent.includes("\\") ? "\\" : "/";
-    els.projectFullPathPreview.textContent = name ? `Caminho: ${parent}${sep}${name}` : `Caminho: ${parent}${sep}<nome>`;
-}
-
 async function submitNewProject() {
     const name = els.projectNameInput.value.trim();
     const parentPath = els.projectParentInput.value.trim();
-    const description = els.projectDescInput.value.trim();
-    const initGit = els.projectInitGit.checked;
     const createGithubRepo = !!state.githubStatus?.connected && els.projectCreateGithub.checked;
     const privateRepo = els.projectGithubVisibility.value !== "public";
 
@@ -1043,7 +1510,7 @@ async function submitNewProject() {
 
     els.confirmNewProjectBtn.disabled = true;
     const originalText = els.confirmNewProjectBtn.textContent;
-    els.confirmNewProjectBtn.textContent = createGithubRepo ? "Criando projeto + GitHub..." : "Criando projeto...";
+    els.confirmNewProjectBtn.textContent = createGithubRepo ? "Criando..." : "Criando...";
 
     try {
         const res = await api("/api/projects", {
@@ -1051,14 +1518,13 @@ async function submitNewProject() {
             body: JSON.stringify({
                 name,
                 parentPath,
-                description,
-                initGit,
+                initGit: true,
                 createGithubRepo,
                 privateRepo,
                 createSession: true,
                 model: els.modelSelect.value || "",
                 plannerModel: els.plannerModelSelect.value || "",
-                mode: els.modeSelect.value || "PLAN_AND_EXECUTE"
+                mode: els.modeSelect.value || "AUTONOMOUS_GOAL"
             })
         });
 
@@ -1072,13 +1538,13 @@ async function submitNewProject() {
         }
 
         if (project.githubCreated && project.pushed) {
-            appendNotice("info", `✅ Projeto "${project.name}" criado, Git iniciado e enviado para ${project.githubRepoUrl}`);
+            appendNotice("info", `✅ Projeto "${project.name}" criado e enviado para ${project.githubRepoUrl}`);
         } else if (project.githubCreated) {
-            appendNotice("warn", `⚠️ ${project.warning || "Projeto criado e repositório criado no GitHub, mas o push falhou."}`);
+            appendNotice("warn", `⚠️ ${project.warning || "Repositório criado no GitHub, mas o push falhou."}`);
         } else if (project.warning) {
             appendNotice("warn", `⚠️ ${project.warning}`);
         } else {
-            appendNotice("info", `✅ Projeto "${project.name}" criado em ${project.workspacePath}${project.gitInitialized ? " (Git inicializado na branch main)." : "."}`);
+            appendNotice("info", `✅ Projeto "${project.name}" criado em ${project.workspacePath}.`);
         }
     } catch (err) {
         els.newProjectError.textContent = err.message;
@@ -1089,21 +1555,55 @@ async function submitNewProject() {
     }
 }
 
-/* ---------- GitHub Account Modal ---------- */
+/* ---------- GitHub Account Modal (OAuth Device Flow + PAT) ---------- */
+
+function stopGithubPolling() {
+    if (state.githubPollTimerId) {
+        clearTimeout(state.githubPollTimerId);
+        state.githubPollTimerId = null;
+    }
+    state.githubDeviceCode = null;
+}
+
+function setGithubAuthTab(mode) {
+    state.githubAuthMode = mode;
+    const isOauth = mode === "oauth";
+    els.tabGithubOauthBtn.classList.toggle("active", isOauth);
+    els.tabGithubOauthBtn.setAttribute("aria-selected", String(isOauth));
+    els.tabGithubTokenBtn.classList.toggle("active", !isOauth);
+    els.tabGithubTokenBtn.setAttribute("aria-selected", String(!isOauth));
+    els.tabGithubOauthPanel.classList.toggle("hidden", !isOauth);
+    els.tabGithubTokenPanel.classList.toggle("hidden", isOauth);
+    els.githubModalError.classList.add("hidden");
+
+    const connected = !!state.githubStatus?.connected;
+    els.startGithubOauthBtn.classList.toggle("hidden", connected || !isOauth);
+    els.confirmGithubConnectBtn.classList.toggle("hidden", connected || isOauth);
+}
 
 async function openGitHubModal(returnToNewProject = false) {
+    stopGithubPolling();
     state.returnToNewProjectAfterGithub = returnToNewProject;
     els.githubModalError.classList.add("hidden");
     els.githubTokenInput.value = "";
+    els.githubDeviceCodePanel.classList.add("hidden");
+
     await loadGitHubStatus();
+    try {
+        const cfg = await api("/api/github/config");
+        if (cfg.oauthClientId) {
+            els.githubOauthClientIdInput.value = cfg.oauthClientId;
+        }
+    } catch {
+        // Non-critical config lookup.
+    }
+
     renderGitHubModalState();
     els.githubModal.classList.remove("hidden");
-    if (!state.githubStatus?.connected) {
-        els.githubTokenInput.focus();
-    }
 }
 
 function closeGitHubModal() {
+    stopGithubPolling();
     els.githubModal.classList.add("hidden");
     if (state.returnToNewProjectAfterGithub) {
         state.returnToNewProjectAfterGithub = false;
@@ -1116,9 +1616,10 @@ function renderGitHubModalState() {
     const connected = !!state.githubStatus?.connected;
     els.githubConnectedView.classList.toggle("hidden", !connected);
     els.githubDisconnectedView.classList.toggle("hidden", connected);
-    els.confirmGithubConnectBtn.classList.toggle("hidden", connected);
 
     if (connected) {
+        els.startGithubOauthBtn.classList.add("hidden");
+        els.confirmGithubConnectBtn.classList.add("hidden");
         const user = state.githubStatus.username || "conta conectada";
         els.githubConnectedName.textContent = state.githubStatus.displayName || user;
         els.githubConnectedLink.textContent = state.githubStatus.username ? `@${user}` : "Perfil";
@@ -1126,8 +1627,92 @@ function renderGitHubModalState() {
         els.githubMaskedToken.textContent = state.githubStatus.maskedToken || "****";
         els.githubTokenSourceHint.innerHTML = state.githubStatus.source === "env"
             ? "Usando variável de ambiente <code>GITHUB_TOKEN</code>."
-            : "Armazenado localmente em <code>data/settings.json</code> (ignorado no Git).";
+            : "Salvo localmente em <code>data/settings.json</code>.";
         els.disconnectGithubBtn.classList.toggle("hidden", state.githubStatus.source === "env");
+    } else {
+        setGithubAuthTab(state.githubAuthMode || "oauth");
+    }
+}
+
+async function startGithubDeviceFlow() {
+    stopGithubPolling();
+    els.githubModalError.classList.add("hidden");
+    const clientId = els.githubOauthClientIdInput.value.trim();
+
+    els.startGithubOauthBtn.disabled = true;
+    const prevText = els.startGithubOauthBtn.textContent;
+    els.startGithubOauthBtn.textContent = "Iniciando...";
+    try {
+        const start = await api("/api/github/oauth/device/start", {
+            method: "POST",
+            body: JSON.stringify({ clientId })
+        });
+        state.githubDeviceCode = start.deviceCode;
+        els.githubUserCode.textContent = start.userCode;
+        els.githubDeviceVerifyLink.href = start.verificationUri || "https://github.com/login/device";
+        els.githubDeviceStatus.textContent = "Aguardando autorização no navegador...";
+        els.githubDeviceCodePanel.classList.remove("hidden");
+        window.open(start.verificationUri || "https://github.com/login/device", "_blank", "noopener");
+
+        scheduleGithubPoll(start.deviceCode, clientId, Math.max(3, start.interval || 5));
+    } catch (err) {
+        els.githubModalError.textContent = err.message;
+        els.githubModalError.classList.remove("hidden");
+    } finally {
+        els.startGithubOauthBtn.disabled = false;
+        els.startGithubOauthBtn.textContent = prevText;
+    }
+}
+
+function scheduleGithubPoll(deviceCode, clientId, intervalSeconds) {
+    state.githubPollTimerId = setTimeout(async () => {
+        if (state.githubDeviceCode !== deviceCode) return;
+        try {
+            const res = await api("/api/github/oauth/device/poll", {
+                method: "POST",
+                body: JSON.stringify({ deviceCode, clientId })
+            });
+            if (res.status === "connected" && res.account) {
+                stopGithubPolling();
+                applyGitHubStatus(res.account);
+                els.githubDeviceCodePanel.classList.add("hidden");
+                renderGitHubModalState();
+                if (state.returnToNewProjectAfterGithub) {
+                    closeGitHubModal();
+                }
+                return;
+            }
+            if (res.status === "pending") {
+                els.githubDeviceStatus.textContent = res.message || "Aguardando autorização...";
+                scheduleGithubPoll(deviceCode, clientId, intervalSeconds);
+                return;
+            }
+            if (res.status === "slow_down") {
+                els.githubDeviceStatus.textContent = res.message || "Aguardando autorização...";
+                scheduleGithubPoll(deviceCode, clientId, intervalSeconds + 5);
+                return;
+            }
+            stopGithubPolling();
+            els.githubDeviceStatus.textContent = "";
+            els.githubModalError.textContent = res.message || "Autorização não concluída.";
+            els.githubModalError.classList.remove("hidden");
+        } catch (err) {
+            stopGithubPolling();
+            els.githubModalError.textContent = err.message;
+            els.githubModalError.classList.remove("hidden");
+        }
+    }, intervalSeconds * 1000);
+}
+
+async function copyGithubUserCode() {
+    const code = els.githubUserCode.textContent.trim();
+    if (!code) return;
+    try {
+        await navigator.clipboard.writeText(code);
+        els.copyGithubUserCodeBtn.textContent = "Copiado!";
+        setTimeout(() => { els.copyGithubUserCodeBtn.textContent = "Copiar"; }, 1400);
+    } catch {
+        els.copyGithubUserCodeBtn.textContent = "Erro";
     }
 }
 
@@ -1158,11 +1743,12 @@ async function connectGitHub() {
         els.githubModalError.classList.remove("hidden");
     } finally {
         els.confirmGithubConnectBtn.disabled = false;
-        els.confirmGithubConnectBtn.textContent = "Validar e Conectar";
+        els.confirmGithubConnectBtn.textContent = "Conectar";
     }
 }
 
 async function disconnectGitHub() {
+    stopGithubPolling();
     els.githubModalError.classList.add("hidden");
     try {
         await api("/api/github/disconnect", { method: "DELETE" });
@@ -1214,13 +1800,190 @@ function clearGenerationProgress() {
     }
 }
 
-function appendMessageCard(kind, roleLabel, content, rawTextOnly) {
+function shortModelName(model) {
+    if (!model) return "";
+    return String(model).replace(/:latest$/i, "");
+}
+
+function formatCompactTokens(tokens) {
+    const n = Math.max(0, Number(tokens) || 0);
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M tok`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k tok`;
+    return `${n} tok`;
+}
+
+function resolveActorMeta(agentName, data) {
+    const rawName = String(agentName || "main").trim();
+    const lower = rawName.toLowerCase();
+    const explicitRole = data?.role ? String(data.role).toUpperCase() : "";
+    const isOrch = explicitRole === "ORCHESTRATOR"
+            || (!explicitRole && (
+                lower === "architect"
+                || lower.startsWith("architect-")
+                || lower.startsWith("reviewer")
+                || lower === "planner"
+                || lower.startsWith("planner-")
+                || lower === "orchestrator"
+                || lower.startsWith("orchestrator-")
+            ));
+
+    const role = isOrch ? "ORCHESTRATOR" : "CODER";
+    const roleLabel = isOrch ? "Orquestrador" : "Coder";
+    const roleClass = isOrch ? "role-orchestrator" : "role-coder";
+
+    let agentLabel = "";
+    if (lower === "architect" || lower.startsWith("architect-")) {
+        agentLabel = "Arquiteto";
+    } else if (lower.startsWith("orchestrator-rescue-m")) {
+        agentLabel = `Resgate · m${rawName.slice("orchestrator-rescue-m".length)}`;
+    } else if (lower.startsWith("orchestrator-checkin-")) {
+        const target = rawName.slice("orchestrator-checkin-".length).replace(/^worker-/i, "");
+        agentLabel = `Check-in · ${target}`;
+    } else if (lower === "reviewer-final") {
+        agentLabel = "Revisor · Final";
+    } else if (lower.startsWith("reviewer-")) {
+        const revPart = rawName.slice("reviewer-".length);
+        const match = revPart.match(/^(.+)-r(\d+)$/i);
+        agentLabel = match ? `Revisor · ${match[1]} (r${match[2]})` : `Revisor · ${revPart}`;
+    } else if (lower === "reviewer") {
+        agentLabel = "Revisor";
+    } else if (lower.startsWith("worker-m")) {
+        agentLabel = `Marco ${rawName.slice("worker-m".length)}`;
+    } else if (lower === "polish-final") {
+        agentLabel = "Polimento · Final";
+    } else if (lower.startsWith("polish-m")) {
+        const polPart = rawName.slice("polish-m".length);
+        const match = polPart.match(/^(.+)-r(\d+)$/i);
+        agentLabel = match ? `Polimento · m${match[1]} (r${match[2]})` : `Polimento · m${polPart}`;
+    } else if (lower !== "main") {
+        agentLabel = rawName;
+    }
+
+    const model = data?.model ? String(data.model) : "";
+    return {
+        agentName: rawName,
+        role,
+        roleLabel,
+        roleClass,
+        agentLabel,
+        model,
+        modelShort: shortModelName(model)
+    };
+}
+
+function recordInferenceEvent(ev, d, isReplay) {
+    const actor = resolveActorMeta(ev.agentName, d);
+    const orchInf = Number(d.orchestratorInferences) || 0;
+    const coderInf = Number(d.coderInferences) || 0;
+    const orchTok = Number(d.orchestratorTokens) || 0;
+    const coderTok = Number(d.coderTokens) || 0;
+
+    if (isReplay) {
+        state.inferenceStats.orchestratorInferences = Math.max(state.inferenceStats.orchestratorInferences, orchInf);
+        state.inferenceStats.coderInferences = Math.max(state.inferenceStats.coderInferences, coderInf);
+        state.inferenceStats.orchestratorTokens = Math.max(state.inferenceStats.orchestratorTokens, orchTok);
+        state.inferenceStats.coderTokens = Math.max(state.inferenceStats.coderTokens, coderTok);
+    } else {
+        state.inferenceStats = {
+            orchestratorInferences: orchInf,
+            coderInferences: coderInf,
+            orchestratorTokens: orchTok,
+            coderTokens: coderTok
+        };
+    }
+
+    const seq = state.inferenceHistory.length + 1;
+    state.inferenceHistory.push({
+        seq,
+        role: actor.role,
+        roleLabel: actor.roleLabel,
+        roleClass: actor.roleClass,
+        agentLabel: actor.agentLabel || actor.roleLabel,
+        model: actor.model,
+        durationMs: d.durationMs,
+        totalTokens: Number(d.totalTokens) || 0,
+        status: d.status || "ok"
+    });
+    if (state.inferenceHistory.length > 30) {
+        state.inferenceHistory.shift();
+    }
+    renderInferencePanel();
+}
+
+function renderInferencePanel() {
+    if (!els.inferenceTotalBadge) return;
+    const orch = state.inferenceStats.orchestratorInferences || 0;
+    const coder = state.inferenceStats.coderInferences || 0;
+    const total = orch + coder;
+
+    els.inferenceTotalBadge.textContent = String(total);
+    els.orchestratorInferenceCount.textContent = String(orch);
+    els.coderInferenceCount.textContent = String(coder);
+    els.orchestratorInferenceMeta.textContent = formatCompactTokens(state.inferenceStats.orchestratorTokens);
+    els.coderInferenceMeta.textContent = formatCompactTokens(state.inferenceStats.coderTokens);
+
+    const orchPct = total > 0 ? (orch / total) * 100 : 0;
+    const coderPct = total > 0 ? (coder / total) * 100 : 0;
+    els.orchestratorRatioBar.style.width = `${orchPct}%`;
+    els.coderRatioBar.style.width = `${coderPct}%`;
+
+    els.inferenceHistoryList.innerHTML = "";
+    if (state.inferenceHistory.length === 0) {
+        els.inferenceHistoryList.innerHTML = `<div class="empty-hint">Nenhuma inferência registrada.</div>`;
+        return;
+    }
+
+    const items = [...state.inferenceHistory].reverse();
+    for (const item of items) {
+        const row = document.createElement("div");
+        row.className = "inference-history-row" + (item.status === "error" ? " status-error" : "");
+        const titleParts = [item.roleLabel, item.agentLabel];
+        if (item.model) titleParts.push(item.model);
+        row.title = titleParts.filter(Boolean).join(" · ");
+        row.innerHTML = `
+            <span class="inference-row-left ${escapeHtml(item.roleClass)}">
+                <span class="inference-row-seq">#${item.seq}</span>
+                <span class="inference-dot"></span>
+                <span class="inference-row-agent">${escapeHtml(item.agentLabel)}</span>
+            </span>
+            <span class="inference-row-right">
+                <span>${escapeHtml(formatDuration(item.durationMs))}</span>
+                <span>${escapeHtml(item.status === "error" ? "erro" : formatCompactTokens(item.totalTokens))}</span>
+            </span>
+        `;
+        els.inferenceHistoryList.appendChild(row);
+    }
+}
+
+function buildActorHeaderHtml(actor) {
+    if (!actor || typeof actor === "string") {
+        return `<span class="actor-tag role-user">${escapeHtml(actor || "Você")}</span>`;
+    }
+    const parts = [`<span class="actor-tag ${escapeHtml(actor.roleClass)}">${escapeHtml(actor.roleLabel)}</span>`];
+    if (actor.agentLabel) {
+        parts.push(`<span class="actor-agent-chip">${escapeHtml(actor.agentLabel)}</span>`);
+    }
+    if (actor.modelShort) {
+        parts.push(`<span class="actor-model-chip" title="${escapeHtml(actor.model)}">${escapeHtml(actor.modelShort)}</span>`);
+    }
+    return parts.join("");
+}
+
+function appendMessageCard(kind, roleOrActor, content, rawTextOnly, images = []) {
     const card = document.createElement("div");
-    card.className = `msg-card msg-${kind}`;
+    let extraClass = "";
+    if (kind === "assistant" && roleOrActor && typeof roleOrActor === "object") {
+        extraClass = roleOrActor.role === "ORCHESTRATOR" ? " from-orchestrator" : " from-coder";
+    }
+    card.className = `msg-card msg-${kind}${extraClass}`;
 
     const roleEl = document.createElement("div");
     roleEl.className = "msg-role";
-    roleEl.textContent = roleLabel;
+    if (kind === "user") {
+        roleEl.textContent = typeof roleOrActor === "string" ? roleOrActor : "Você";
+    } else {
+        roleEl.innerHTML = buildActorHeaderHtml(roleOrActor);
+    }
 
     const bodyEl = document.createElement("div");
     bodyEl.className = "md-body";
@@ -1233,16 +1996,33 @@ function appendMessageCard(kind, roleLabel, content, rawTextOnly) {
 
     card.appendChild(roleEl);
     card.appendChild(bodyEl);
+
+    if (Array.isArray(images) && images.length > 0) {
+        const grid = document.createElement("div");
+        grid.className = "msg-images-grid";
+        for (const src of images) {
+            const img = document.createElement("img");
+            img.className = "msg-image-thumb";
+            img.src = src;
+            img.alt = "Imagem anexada";
+            img.loading = "lazy";
+            img.addEventListener("click", () => openLightbox(src));
+            grid.appendChild(img);
+        }
+        card.appendChild(grid);
+    }
+
     els.timeline.appendChild(card);
     return bodyEl;
 }
 
-function appendReasoningDelta(prefix, delta) {
+function appendReasoningDelta(actor, delta) {
     if (!state.streamingReasoningNode) {
         const details = document.createElement("details");
         details.className = "card-details";
         details.open = true;
-        details.innerHTML = `<summary><span>🧠 ${escapeHtml(prefix)}Raciocínio</span><span class="tool-badge running">pensando</span></summary><div class="card-body"><pre class="reasoning-text"></pre></div>`;
+        const label = actor?.agentLabel ? `${actor.agentLabel} · Raciocínio` : "Raciocínio";
+        details.innerHTML = `<summary><span class="tool-summary-wrap"><span class="tool-actor-tag ${escapeHtml(actor.roleClass)}">${escapeHtml(actor.roleLabel)}</span><span>🧠 ${escapeHtml(label)}</span></span><span class="tool-badge running">pensando</span></summary><div class="card-body"><pre class="reasoning-text"></pre></div>`;
         els.timeline.appendChild(details);
         state.streamingReasoningNode = details;
         state.streamingReasoningText = "";
@@ -1251,7 +2031,7 @@ function appendReasoningDelta(prefix, delta) {
     state.streamingReasoningNode.querySelector(".reasoning-text").textContent = state.streamingReasoningText;
 }
 
-function finalizeReasoning(prefix, fullReasoning) {
+function finalizeReasoning(actor, fullReasoning) {
     if (state.streamingReasoningNode) {
         state.streamingReasoningNode.querySelector(".reasoning-text").textContent = fullReasoning || state.streamingReasoningText;
         const badge = state.streamingReasoningNode.querySelector(".tool-badge");
@@ -1263,21 +2043,22 @@ function finalizeReasoning(prefix, fullReasoning) {
     } else if (fullReasoning) {
         const details = document.createElement("details");
         details.className = "card-details";
-        details.innerHTML = `<summary><span>🧠 ${escapeHtml(prefix)}Raciocínio</span><span class="tool-badge ok">concluído</span></summary><div class="card-body"><pre class="reasoning-text">${escapeHtml(fullReasoning)}</pre></div>`;
+        const label = actor?.agentLabel ? `${actor.agentLabel} · Raciocínio` : "Raciocínio";
+        details.innerHTML = `<summary><span class="tool-summary-wrap"><span class="tool-actor-tag ${escapeHtml(actor.roleClass)}">${escapeHtml(actor.roleLabel)}</span><span>🧠 ${escapeHtml(label)}</span></span><span class="tool-badge ok">concluído</span></summary><div class="card-body"><pre class="reasoning-text">${escapeHtml(fullReasoning)}</pre></div>`;
         els.timeline.appendChild(details);
     }
 }
 
-function appendAssistantDelta(prefix, delta) {
+function appendAssistantDelta(actor, delta) {
     if (!state.streamingAssistantNode) {
         state.streamingAssistantText = "";
-        state.streamingAssistantNode = appendMessageCard("assistant", `${prefix}DevBuddy`, "", true);
+        state.streamingAssistantNode = appendMessageCard("assistant", actor, "", true);
     }
     state.streamingAssistantText += delta;
     state.streamingAssistantNode.textContent = state.streamingAssistantText;
 }
 
-function finalizeAssistantMessage(prefix, fullContent, isReplay) {
+function finalizeAssistantMessage(actor, fullContent, isReplay) {
     flushActiveTypewriter();
     const text = fullContent || state.streamingAssistantText;
     if (state.streamingAssistantNode) {
@@ -1290,11 +2071,11 @@ function finalizeAssistantMessage(prefix, fullContent, isReplay) {
     if (!text) return;
 
     if (isReplay) {
-        appendMessageCard("assistant", `${prefix}DevBuddy`, text, false);
+        appendMessageCard("assistant", actor, text, false);
         return;
     }
 
-    const bodyEl = appendMessageCard("assistant", `${prefix}DevBuddy`, "", true);
+    const bodyEl = appendMessageCard("assistant", actor, "", true);
     const step = Math.max(4, Math.ceil(text.length / 110));
     let pos = 0;
 
@@ -1321,8 +2102,9 @@ function formatDuration(ms) {
 function createOrUpdateToolCard(agentName, toolCallId, toolName, rawArgs, startedData, finishedData) {
     const key = `${agentName || "main"}:${toolCallId}`;
     let details = state.toolCardsById.get(key);
-    const prefix = agentName && agentName !== "main" ? `[${agentName}] ` : "";
     const activeData = finishedData || startedData || {};
+    const actor = resolveActorMeta(agentName, activeData);
+    const prefix = actor.agentLabel ? `[${actor.agentLabel}] ` : "";
 
     if (!details) {
         details = document.createElement("details");
@@ -1330,6 +2112,7 @@ function createOrUpdateToolCard(agentName, toolCallId, toolName, rawArgs, starte
         details.innerHTML = `
             <summary>
                 <div class="tool-summary-wrap">
+                    <span class="tool-actor-tag ${escapeHtml(actor.roleClass)}" title="${escapeHtml(actor.model || actor.roleLabel)}">${escapeHtml(actor.role === "ORCHESTRATOR" ? "Orq" : "Coder")}</span>
                     <span class="tool-category-pill cat-executing">⚙️ Execução</span>
                     <span class="tool-summary-text">${escapeHtml(prefix + (toolName || "tool"))}</span>
                     <span class="tool-name-subtle">${escapeHtml(toolName || "tool")}</span>

@@ -119,8 +119,7 @@ public class EditFileTool implements AgentTool {
             List<Integer> matchedStartIndices = findNormalizedMatches(origLines, targetLines);
 
             if (matchedStartIndices.isEmpty()) {
-                return ToolResult.error("Trecho 'target' não encontrado em " + relPath
-                        + ". Use read_file para conferir o conteúdo exato antes de editar.");
+                return ToolResult.error(buildNotFoundMessage(relPath, origLines, targetLines));
             }
             if (matchedStartIndices.size() > 1) {
                 return ToolResult.error("O trecho 'target' corresponde a " + matchedStartIndices.size()
@@ -162,6 +161,94 @@ public class EditFileTool implements AgentTool {
 
     private String[] splitNormalizedLines(String text) {
         return text.replace("\r\n", "\n").replace("\r", "\n").split("\n", -1);
+    }
+
+    private String buildNotFoundMessage(String relPath, String[] origLines, String[] targetLines) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("Trecho 'target' não encontrado em ").append(relPath)
+                .append(" (").append(origLines.length).append(" linhas). ")
+                .append("Use read_file para conferir o conteúdo exato antes de editar.");
+        if (origLines.length <= 250) {
+            msg.append(" Para arquivos curtos, você também pode reescrever com write_file se precisar de várias correções.");
+        }
+
+        String anchor = "";
+        for (String t : targetLines) {
+            String trimmed = t.trim();
+            if (trimmed.length() >= 4) {
+                anchor = trimmed;
+                break;
+            }
+        }
+        if (!anchor.isEmpty()) {
+            int bestIdx = -1;
+            double bestScore = 0.0;
+            java.util.Set<String> anchorTokens = tokenize(anchor);
+            String anchorLower = anchor.toLowerCase();
+
+            for (int i = 0; i < origLines.length; i++) {
+                String candidate = origLines[i].trim();
+                if (candidate.isEmpty()) {
+                    continue;
+                }
+                double score = computeLineSimilarity(anchorLower, anchorTokens, candidate.toLowerCase());
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx >= 0 && bestScore >= 0.35) {
+                int start = Math.max(0, bestIdx - 3);
+                int end = Math.min(origLines.length - 1, bestIdx + 3);
+                StringBuilder snippet = new StringBuilder();
+                for (int i = start; i <= end; i++) {
+                    String lineText = (i + 1) + ": " + origLines[i] + "\n";
+                    if (snippet.length() + lineText.length() > 900) {
+                        break;
+                    }
+                    snippet.append(lineText);
+                }
+                if (!snippet.isEmpty()) {
+                    msg.append("\n\nTrecho mais próximo encontrado no arquivo real:\n")
+                            .append(snippet.toString().stripTrailing());
+                }
+            }
+        }
+        return msg.toString();
+    }
+
+    private java.util.Set<String> tokenize(String text) {
+        String[] parts = text.toLowerCase().split("[^a-z0-9_]+");
+        java.util.Set<String> tokens = new java.util.HashSet<>();
+        for (String p : parts) {
+            if (p.length() >= 2) {
+                tokens.add(p);
+            }
+        }
+        return tokens;
+    }
+
+    private double computeLineSimilarity(String anchorLower, java.util.Set<String> anchorTokens, String candidateLower) {
+        if (candidateLower.contains(anchorLower) || anchorLower.contains(candidateLower)) {
+            int minLen = Math.min(anchorLower.length(), candidateLower.length());
+            int maxLen = Math.max(anchorLower.length(), candidateLower.length());
+            return maxLen == 0 ? 0.0 : Math.max(0.6, (double) minLen / maxLen);
+        }
+        if (anchorTokens.isEmpty()) {
+            return 0.0;
+        }
+        java.util.Set<String> candTokens = tokenize(candidateLower);
+        if (candTokens.isEmpty()) {
+            return 0.0;
+        }
+        int hits = 0;
+        for (String tok : anchorTokens) {
+            if (candTokens.contains(tok)) {
+                hits++;
+            }
+        }
+        return (double) hits / Math.max(anchorTokens.size(), candTokens.size());
     }
 
     private List<Integer> findNormalizedMatches(String[] origLines, String[] targetLines) {

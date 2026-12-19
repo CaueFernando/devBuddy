@@ -19,19 +19,21 @@ public class DevBuddyProperties {
     private Workspace workspace = new Workspace();
     private GitHub github = new GitHub();
     private Web web = new Web();
+    private Browser browser = new Browser();
 
     /**
      * Settings for the local OpenAI-compatible inference server (LM Studio, llama-server, Ollama).
      */
     @Data
     public static class Llm {
-        private String baseUrl = "http://localhost:1234/v1";
+        private String baseUrl = "http://localhost:11434/v1";
         private String plannerBaseUrl = "";
-        private String apiKey = "lm-studio";
+        private String apiKey = "ollama";
         private String defaultModel = "";
         private String plannerModel = "";
         private String workerModel = "";
-        private double temperature = 0.2;
+        private double temperature = 0.85;
+        private double topP = 0.95;
         private int maxOutputTokens = 4096;
         private int contextWindowTokens = 32768;
         private int connectTimeoutSeconds = 15;
@@ -58,6 +60,8 @@ public class DevBuddyProperties {
         private int maxIterationsPerMilestone = 40;
         private int maxAttemptsPerMilestone = 2;
         private int maxReviewRounds = 1;
+        private int orchestratorCheckInInterval = 0;
+        private boolean reviewOnlyAtEnd = false;
         private boolean autoGitCheckpoints = true;
         private boolean autoApproveInGoalMode = true;
     }
@@ -92,6 +96,8 @@ public class DevBuddyProperties {
     @Data
     public static class GitHub {
         private String apiBaseUrl = "https://api.github.com";
+        private String oauthBaseUrl = "https://github.com";
+        private String oauthClientId = "";
         private boolean defaultPrivateRepos = true;
     }
 
@@ -106,5 +112,13 @@ public class DevBuddyProperties {
         private int maxFetchChars = 8000;
         private int maxSearchResults = 6;
         private boolean allowLocalHosts = false;
+    }
+
+    /**
+     * Settings controlling automatic browser launch when the embedded web server starts.
+     */
+    @Data
+    public static class Browser {
+        private boolean autoOpen = true;
     }
 }

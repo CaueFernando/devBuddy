@@ -66,6 +66,33 @@ class EditFileToolTest {
         assertThat(result.output()).contains("múltiplas vezes");
     }
 
+    @Test
+    void missingTargetReturnsClosestRealLinesAndHint(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("index.html");
+        Files.writeString(file, """
+                <!DOCTYPE html>
+                <html>
+                <body>
+                    <main class="container mx-auto p-6">
+                        <h1 class="text-slate-100">JSnes</h1>
+                    </main>
+                </body>
+                </html>
+                """, StandardCharsets.UTF_8);
+
+        ObjectNode args = objectMapper.createObjectNode();
+        args.put("path", "index.html");
+        args.put("target", "    <main class.container mx-auto p-6>");
+        args.put("replacement", "    <main class=\"max-w-5xl mx-auto p-6\">");
+
+        ToolResult result = editTool.execute(args, contextFor(tempDir));
+        assertThat(result.success()).isFalse();
+        assertThat(result.output())
+                .contains("Trecho mais próximo encontrado no arquivo real")
+                .contains("4:     <main class=\"container mx-auto p-6\">")
+                .contains("write_file");
+    }
+
     private ToolContext contextFor(Path root) {
         return ToolContext.builder()
                 .workspaceRoot(root)

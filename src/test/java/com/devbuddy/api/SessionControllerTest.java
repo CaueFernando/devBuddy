@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -15,6 +16,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
+@TestPropertySource(properties = {
+        "devbuddy.storage.settings-file=target/test-data/settings.json",
+        "devbuddy.storage.sessions-dir=target/test-data/sessions"
+})
 class SessionControllerTest {
 
     @Autowired
@@ -44,5 +49,49 @@ class SessionControllerTest {
                         .content("{\"message\":\"oi\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_PLAIN));
+    }
+
+    @Test
+    void rejectsInvalidImageDataUrlOnSubmitMessage() throws Exception {
+        String createdJson = mockMvc.perform(post("/api/sessions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"img-test\"}"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String sessionId = new tools.jackson.databind.ObjectMapper().readTree(createdJson).path("id").asString();
+
+        try {
+            mockMvc.perform(post("/api/sessions/" + sessionId + "/messages")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"message\":\"oi\",\"images\":[\"https://evil.example/a.png\"]}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("bad_request"));
+        } finally {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + sessionId));
+        }
+    }
+
+    @Test
+    void defaultsToAutonomousGoalAndNormalizesLegacyPlanAndExecute() throws Exception {
+        String createdDefault = mockMvc.perform(post("/api/sessions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"auto-default\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.mode").value("AUTONOMOUS_GOAL"))
+                .andReturn().getResponse().getContentAsString();
+        String defaultId = new tools.jackson.databind.ObjectMapper().readTree(createdDefault).path("id").asString();
+
+        String createdLegacy = mockMvc.perform(post("/api/sessions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"legacy-plan\",\"mode\":\"PLAN_AND_EXECUTE\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.mode").value("AUTONOMOUS_GOAL"))
+                .andReturn().getResponse().getContentAsString();
+        String legacyId = new tools.jackson.databind.ObjectMapper().readTree(createdLegacy).path("id").asString();
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + defaultId));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + legacyId));
     }
 }

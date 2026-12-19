@@ -120,6 +120,61 @@ class GitHubServiceTest {
         assertThat(service.resolveActiveToken()).isEmpty();
     }
 
+    @Test
+    void completesOauthDeviceFlowAndConnectsAccount(@TempDir Path tempDir) {
+        AtomicInteger pollCount = new AtomicInteger(0);
+
+        server.createContext("/login/device/code", exchange -> writeJson(exchange, 200, """
+                {
+                  "device_code": "dev-code-123",
+                  "user_code": "ABCD-1234",
+                  "verification_uri": "https://github.com/login/device",
+                  "expires_in": 900,
+                  "interval": 2
+                }
+                """));
+
+        server.createContext("/login/oauth/access_token", exchange -> {
+            if (pollCount.incrementAndGet() == 1) {
+                writeJson(exchange, 200, "{\"error\":\"authorization_pending\"}");
+            } else {
+                writeJson(exchange, 200, "{\"access_token\":\"gho_oauthToken5555\",\"token_type\":\"bearer\",\"scope\":\"repo\"}");
+            }
+        });
+
+        server.createContext("/user", exchange -> writeJson(exchange, 200, """
+                {
+                  "login": "oauthuser",
+                  "name": "OAuth User",
+                  "html_url": "https://github.com/oauthuser"
+                }
+                """));
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getGithub().setApiBaseUrl("http://127.0.0.1:" + port);
+        props.getGithub().setOauthBaseUrl("http://127.0.0.1:" + port);
+        props.getStorage().setSettingsFile(tempDir.resolve("settings.json").toString());
+
+        ObjectMapper mapper = new ObjectMapper();
+        DevBuddySettingsService settings = new DevBuddySettingsService(props, mapper);
+        GitHubService service = new GitHubService(HttpClient.newHttpClient(), mapper, props, settings);
+
+        GitHubService.DeviceFlowStart start = service.startDeviceFlow("Ov23liTestClientId");
+        assertThat(start.userCode()).isEqualTo("ABCD-1234");
+        assertThat(start.deviceCode()).isEqualTo("dev-code-123");
+        assertThat(service.getEffectiveOauthClientId()).isEqualTo("Ov23liTestClientId");
+
+        GitHubService.DeviceFlowPollResult pending = service.pollDeviceFlow(start.deviceCode(), null);
+        assertThat(pending.status()).isEqualTo("pending");
+        assertThat(pending.account()).isNull();
+
+        GitHubService.DeviceFlowPollResult connected = service.pollDeviceFlow(start.deviceCode(), null);
+        assertThat(connected.status()).isEqualTo("connected");
+        assertThat(connected.account()).isNotNull();
+        assertThat(connected.account().username()).isEqualTo("oauthuser");
+        assertThat(connected.account().maskedToken()).isEqualTo("gho_...5555");
+    }
+
     private static void writeJson(HttpExchange exchange, int status, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");

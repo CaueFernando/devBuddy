@@ -34,6 +34,20 @@ public class FallbackToolCallParser {
     private static final Pattern TOOL_CALL_TAG_PATTERN =
             Pattern.compile("(?s)<tool_call>\\s*(\\{.*?\\})\\s*</tool_call>");
 
+    private static final Pattern QWEN_XML_TOOL_CALL_PATTERN =
+            Pattern.compile("(?s)(?:<tool_call>\\s*)?<function=([a-zA-Z0-9_-]+)>(.*?)</function>(?:\\s*</tool_call>)?");
+
+    private static final Pattern QWEN_XML_PARAM_PATTERN =
+            Pattern.compile("(?s)<parameter=([a-zA-Z0-9_-]+)>(.*?)</parameter>");
+
+    private static final Set<String> INT_PARAM_NAMES = Set.of(
+            "start_line", "end_line", "timeout_seconds", "max_results", "max_chars"
+    );
+
+    private static final Set<String> BOOL_PARAM_NAMES = Set.of(
+            "case_sensitive", "recursive"
+    );
+
     private static final Pattern FENCED_JSON_PATTERN =
             Pattern.compile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```");
 
@@ -106,6 +120,21 @@ public class FallbackToolCallParser {
         }
         tagMatcher.appendTail(afterTags);
         remaining = afterTags.toString();
+
+        // 1b) Qwen3-Coder XML <function=name><parameter=key>value</parameter></function> blocks
+        Matcher xmlMatcher = QWEN_XML_TOOL_CALL_PATTERN.matcher(remaining);
+        StringBuilder afterXml = new StringBuilder();
+        while (xmlMatcher.find()) {
+            ToolCall parsed = tryParseQwenXmlToolCall(xmlMatcher.group(1), xmlMatcher.group(2), knownToolNames);
+            if (parsed != null) {
+                outToolCalls.add(parsed);
+                xmlMatcher.appendReplacement(afterXml, "");
+            } else {
+                xmlMatcher.appendReplacement(afterXml, Matcher.quoteReplacement(xmlMatcher.group(0)));
+            }
+        }
+        xmlMatcher.appendTail(afterXml);
+        remaining = afterXml.toString();
 
         // 2) Fenced JSON blocks containing {"name": "...", "arguments": {...}}
         Matcher fencedMatcher = FENCED_JSON_PATTERN.matcher(remaining);
@@ -202,6 +231,64 @@ public class FallbackToolCallParser {
             }
         }
         return -1;
+    }
+
+    private ToolCall tryParseQwenXmlToolCall(
+            String rawToolName,
+            String body,
+            Set<String> knownToolNames
+    ) {
+        String toolName = rawToolName == null ? "" : rawToolName.trim();
+        if (toolName.isEmpty()) {
+            return null;
+        }
+        if (knownToolNames != null && !knownToolNames.isEmpty() && !knownToolNames.contains(toolName)) {
+            return null;
+        }
+
+        java.util.Map<String, Object> argsMap = new java.util.LinkedHashMap<>();
+        Matcher paramMatcher = QWEN_XML_PARAM_PATTERN.matcher(body == null ? "" : body);
+        while (paramMatcher.find()) {
+            String key = paramMatcher.group(1).trim();
+            String value = paramMatcher.group(2);
+            // Strip only a single leading and trailing newline emitted by Qwen3-Coder's XML template.
+            if (value.startsWith("\r\n")) {
+                value = value.substring(2);
+            } else if (value.startsWith("\n")) {
+                value = value.substring(1);
+            }
+            if (value.endsWith("\r\n")) {
+                value = value.substring(0, value.length() - 2);
+            } else if (value.endsWith("\n")) {
+                value = value.substring(0, value.length() - 1);
+            }
+
+            if (INT_PARAM_NAMES.contains(key)) {
+                try {
+                    argsMap.put(key, Integer.parseInt(value.trim()));
+                    continue;
+                } catch (NumberFormatException ignored) {
+                    // Keep raw string if not a valid integer.
+                }
+            } else if (BOOL_PARAM_NAMES.contains(key)) {
+                String trimmedBool = value.trim().toLowerCase();
+                if ("true".equals(trimmedBool) || "false".equals(trimmedBool)) {
+                    argsMap.put(key, Boolean.parseBoolean(trimmedBool));
+                    continue;
+                }
+            }
+            argsMap.put(key, value);
+        }
+
+        String argsJson = objectMapper.writeValueAsString(argsMap);
+        return ToolCall.builder()
+                .id("call_fallback_" + fallbackSequence.incrementAndGet())
+                .type("function")
+                .function(ToolCall.FunctionCall.builder()
+                        .name(toolName)
+                        .arguments(argsJson)
+                        .build())
+                .build();
     }
 
     private ToolCall tryParseToolJson(

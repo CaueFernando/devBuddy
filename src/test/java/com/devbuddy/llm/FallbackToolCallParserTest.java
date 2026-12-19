@@ -232,4 +232,57 @@ class FallbackToolCallParserTest {
         assertThat(parsed.toolCalls().getFirst().getFunction().getName()).isEqualTo("write_file");
         assertThat(parsed.content()).isEqualTo("Vou tentar gravar:");
     }
+
+    @Test
+    void extractsQwen3CoderXmlFunctionAndParameterToolCalls() throws Exception {
+        String raw = """
+                Vou corrigir o HTML e conferir o pom.xml.
+
+                <tool_call>
+                <function=edit_file>
+                <parameter=path>
+                src/main/resources/static/index.html
+                </parameter>
+                <parameter=target>
+                <div class="old-box">
+                </parameter>
+                <parameter=replacement>
+                <div class="container mx-auto">
+                </parameter>
+                </function>
+                </tool_call>
+
+                <function=read_file>
+                <parameter=path>
+                pom.xml
+                </parameter>
+                <parameter=start_line>
+                1
+                </parameter>
+                </function>
+                """;
+
+        FallbackToolCallParser.ParsedOutput parsed = parser.parse(
+                raw,
+                "",
+                List.of(),
+                Set.of("edit_file", "read_file")
+        );
+
+        assertThat(parsed.toolCalls()).hasSize(2);
+        assertThat(parsed.content()).isEqualTo("Vou corrigir o HTML e conferir o pom.xml.");
+
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode editArgs = mapper.readTree(parsed.toolCalls().get(0).getFunction().getArguments());
+        assertThat(parsed.toolCalls().get(0).getFunction().getName()).isEqualTo("edit_file");
+        assertThat(editArgs.path("path").asString()).isEqualTo("src/main/resources/static/index.html");
+        assertThat(editArgs.path("target").asString()).isEqualTo("<div class=\"old-box\">");
+        assertThat(editArgs.path("replacement").asString()).isEqualTo("<div class=\"container mx-auto\">");
+
+        JsonNode readArgs = mapper.readTree(parsed.toolCalls().get(1).getFunction().getArguments());
+        assertThat(parsed.toolCalls().get(1).getFunction().getName()).isEqualTo("read_file");
+        assertThat(readArgs.path("path").asString()).isEqualTo("pom.xml");
+        assertThat(readArgs.path("start_line").isInt()).isTrue();
+        assertThat(readArgs.path("start_line").asInt()).isEqualTo(1);
+    }
 }

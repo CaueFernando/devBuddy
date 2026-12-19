@@ -26,7 +26,7 @@ import java.util.stream.Stream;
 @RequiredArgsConstructor
 public class SkillService {
 
-    private static final int MAX_INJECTED_CHARS = 5000;
+    private static final int MAX_INJECTED_CHARS = 8000;
 
     private final DevBuddyProperties properties;
 
@@ -80,7 +80,13 @@ public class SkillService {
                 || containsAny(lowerPrompt, "java", "spring", "springboot", "maven", "jdk", "lombok", "rest", "api");
         boolean isWebUiTask = hasFile(workspaceRoot, "src/main/resources/static/index.html")
                 || hasFile(workspaceRoot, "index.html")
-                || containsAny(lowerPrompt, "web", "html", "css", "js", "javascript", "ui", "interface", "front", "frontend", "pagina", "página", "tela", "calculadora", "calculator", "dashboard");
+                || containsAny(lowerPrompt,
+                        "web", "html", "css", "js", "javascript", "ui", "interface",
+                        "front", "frontend", "pagina", "página", "tela", "site", "app",
+                        "plataforma", "portal", "dashboard", "calculadora", "calculator",
+                        "emulador", "emulator", "snes", "nes", "jogo", "game", "player",
+                        "react", "vue", "vite", "tailwind", "bootstrap", "thymeleaf",
+                        "primefaces", "jsf", "visual", "estilo", "design", "layout", "cdn");
 
         Set<String> selectedIds = new LinkedHashSet<>();
         List<SkillInfo> selected = new ArrayList<>();

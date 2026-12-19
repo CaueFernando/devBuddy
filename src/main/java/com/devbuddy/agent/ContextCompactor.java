@@ -31,11 +31,74 @@ public class ContextCompactor {
     private final DevBuddyProperties properties;
 
     public boolean shouldCompact(AgentSession session) {
+        return shouldCompactHistory(session.snapshotHistory(), session.getLastPromptTokens());
+    }
+
+    public boolean shouldCompactHistory(List<ChatMessage> history, int lastPromptTokens) {
         int contextWindow = Math.max(2048, properties.getLlm().getContextWindowTokens());
         double ratio = properties.getAgent().getCompactThresholdRatio();
         int threshold = (int) (contextWindow * ratio);
-        int current = Math.max(session.getLastPromptTokens(), tokenEstimator.estimateTokens(session.snapshotHistory()));
-        return current >= threshold && session.snapshotHistory().size() > KEEP_RECENT_MESSAGES + 2;
+        int current = Math.max(lastPromptTokens, tokenEstimator.estimateTokens(history));
+        return current >= threshold && history.size() > KEEP_RECENT_MESSAGES + 2;
+    }
+
+    /**
+     * Compacts an isolated worker's history while preserving its system prompt and initial task message.
+     * Returns {@code null} when the history is too short to compact safely.
+     */
+    public List<ChatMessage> compactHistory(
+            AgentSession session,
+            String agentName,
+            List<ChatMessage> history,
+            String model,
+            CancellationToken cancel
+    ) {
+        if (history == null || history.size() <= KEEP_RECENT_MESSAGES + 3) {
+            return null;
+        }
+
+        int beforeTokens = Math.max(session.getLastPromptTokens(), tokenEstimator.estimateTokens(history));
+        ChatMessage systemMessage = "system".equals(history.getFirst().getRole()) ? history.getFirst() : null;
+        int afterSys = systemMessage != null ? 1 : 0;
+        ChatMessage taskMessage = (afterSys < history.size() && "user".equals(history.get(afterSys).getRole()))
+                ? history.get(afterSys)
+                : null;
+        int startIdx = afterSys + (taskMessage != null ? 1 : 0);
+        int splitIdx = findSafeSplitIndex(history, startIdx);
+
+        if (splitIdx <= startIdx) {
+            return null;
+        }
+
+        List<ChatMessage> toSummarize = history.subList(startIdx, splitIdx);
+        List<ChatMessage> recentTail = new ArrayList<>(history.subList(splitIdx, history.size()));
+
+        String summaryText = summarizeWithLlmOrFallback(toSummarize, session.getPlan(), model, cancel);
+
+        List<ChatMessage> compacted = new ArrayList<>();
+        if (systemMessage != null) {
+            compacted.add(systemMessage);
+        }
+        if (taskMessage != null) {
+            compacted.add(taskMessage);
+        }
+        compacted.add(ChatMessage.user("[RESUMO DO CONTEXTO COMPACTADO]\n" + summaryText));
+        compacted.addAll(recentTail);
+
+        int afterTokens = tokenEstimator.estimateTokens(compacted);
+        session.setLastPromptTokens(afterTokens);
+
+        eventBusService.emit(session.getId(), agentName == null ? "main" : agentName, "context_compacted", Map.of(
+                "beforeTokens", beforeTokens,
+                "afterTokens", afterTokens,
+                "removedMessages", toSummarize.size()
+        ));
+        eventBusService.emit(session.getId(), "main", "token_usage", Map.of(
+                "promptTokens", afterTokens,
+                "contextWindowTokens", properties.getLlm().getContextWindowTokens(),
+                "totalTokensUsed", session.getTotalTokensUsed()
+        ));
+        return compacted;
     }
 
     /**
@@ -120,6 +183,10 @@ public class ContextCompactor {
             String snippet = msg.getContent() == null ? "" : msg.getContent();
             if (snippet.length() > 800) {
                 snippet = snippet.substring(0, 800) + "...";
+            }
+            if (msg.getImages() != null && !msg.getImages().isEmpty()) {
+                snippet = (snippet.isBlank() ? "" : snippet + " ")
+                        + "[" + msg.getImages().size() + " imagem(ns) anexada(s)]";
             }
             transcript.append(msg.getRole()).append(": ").append(snippet).append("\n");
         }

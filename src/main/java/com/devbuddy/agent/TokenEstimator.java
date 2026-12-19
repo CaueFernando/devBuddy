@@ -27,6 +27,9 @@ public class TokenEstimator {
             if (msg.getContent() != null) {
                 totalChars += msg.getContent().length();
             }
+            if (msg.getImages() != null && !msg.getImages().isEmpty()) {
+                overhead += msg.getImages().size() * 256;
+            }
             if (msg.getToolCalls() != null) {
                 for (ToolCall tc : msg.getToolCalls()) {
                     overhead += 10;

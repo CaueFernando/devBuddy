@@ -2,6 +2,7 @@ package com.devbuddy.agent;
 
 import com.devbuddy.config.DevBuddyProperties;
 import com.devbuddy.llm.LlmClient;
+import com.devbuddy.llm.LlmClientException;
 import com.devbuddy.llm.LlmStreamListener;
 import com.devbuddy.llm.dto.LlmRequest;
 import com.devbuddy.llm.dto.LlmResponse;
@@ -115,6 +116,223 @@ class AgentOrchestratorTest {
                 .extracting(AgentEvent::getType)
                 .contains("circuit_breaker");
         assertThat(session.getHistory().getLast().getContent()).contains("circuit breaker");
+    }
+
+    @Test
+    void recoversFromOllamaToolParseHttp500WithoutCrashing(@TempDir Path workspace) {
+        LlmClientException ollamaParseError = new LlmClientException(
+                "Servidor LLM retornou HTTP 500: {\"error\":{\"message\":\"invalid arguments in call to tool \\\"edit_file\\\": invalid character 't' looking for beginning of object key string\\nrepair failed to produce valid JSON arguments\"}}",
+                500
+        );
+        StubLlmClient stubLlm = StubLlmClient.withActions(List.of(
+                ollamaParseError,
+                textResponse("Recuperei após erro de JSON no servidor LLM.")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s_http500", "RecoverHttp500", workspace.toString());
+        session.setModel("local-test-model");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator.runIsolatedWorker(
+                session,
+                "worker-1",
+                "Sys",
+                "Execute a tarefa",
+                false,
+                4,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.completedCleanly()).isTrue();
+        assertThat(outcome.hitCircuitBreaker()).isFalse();
+        assertThat(outcome.finalAnswer()).contains("Recuperei após erro de JSON");
+        assertThat(stubLlm.capturedRequests).hasSize(2);
+        assertThat(stubLlm.capturedRequests.get(1).getMessages())
+                .anySatisfy(msg -> {
+                    assertThat(msg.getRole()).isEqualTo("user");
+                    assertThat(msg.getContent()).contains("[SISTEMA]").contains("JSON estrito");
+                });
+        assertThat(harness.eventBus.getHistory("s_http500"))
+                .extracting(AgentEvent::getType)
+                .contains("circuit_breaker");
+    }
+
+    @Test
+    void isolatedWorkerExcludesUpdatePlanTool(@TempDir Path workspace) {
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse("Concluído sem update_plan.")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s_no_plan", "NoPlan", workspace.toString());
+        session.setModel("local-test-model");
+
+        harness.orchestrator.runIsolatedWorker(
+                session,
+                "worker-1",
+                "Sys",
+                "Implemente a tarefa",
+                false,
+                2,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(stubLlm.capturedRequests).hasSize(1);
+        List<String> toolNames = stubLlm.capturedRequests.getFirst().getTools().stream()
+                .map(spec -> spec.getFunction().getName())
+                .toList();
+        assertThat(toolNames).doesNotContain("update_plan");
+        assertThat(toolNames).contains("write_file", "read_file");
+    }
+
+    @Test
+    void repetitionLoopExhaustingNudgesTriggersCircuitBreaker(@TempDir Path workspace) {
+        LlmResponse loopResponse = LlmResponse.builder()
+                .content("[INFO] ------------------------------------------------------------------------\n".repeat(5))
+                .finishReason("repetition_loop")
+                .build();
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                loopResponse,
+                loopResponse,
+                loopResponse
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s_rep_cb", "RepCircuit", workspace.toString());
+        session.setModel("local-test-model");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator.runIsolatedWorker(
+                session,
+                "worker-1",
+                "Sys",
+                "Execute a tarefa",
+                false,
+                6,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.hitCircuitBreaker()).isTrue();
+        assertThat(outcome.completedCleanly()).isFalse();
+        assertThat(outcome.finalAnswer()).contains("circuit breaker");
+        assertThat(stubLlm.capturedRequests).hasSize(3);
+    }
+
+    @Test
+    void tracksOrchestratorAndCoderInferencesAndTagsEvents(@TempDir Path workspace) {
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse("Plano arquitetural pronto."),
+                textResponse("Marco 1 implementado.")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s_metrics", "Metrics", workspace.toString());
+        session.setModel("devbuddy-coder-128k:latest");
+        session.setPlannerModel("devbuddy-orchestrator-128k:latest");
+
+        harness.orchestrator.runIsolatedWorker(
+                session,
+                "architect",
+                "Sys",
+                "Planeje",
+                true,
+                3,
+                true,
+                false,
+                "devbuddy-orchestrator-128k:latest",
+                null,
+                new CancellationToken()
+        );
+        harness.orchestrator.runIsolatedWorker(
+                session,
+                "worker-m1",
+                "Sys",
+                "Implemente",
+                false,
+                3,
+                true,
+                false,
+                "devbuddy-coder-128k:latest",
+                null,
+                new CancellationToken()
+        );
+
+        assertThat(session.getOrchestratorInferences()).isEqualTo(1);
+        assertThat(session.getCoderInferences()).isEqualTo(1);
+        assertThat(session.getOrchestratorTokens()).isGreaterThan(0);
+        assertThat(session.getCoderTokens()).isGreaterThan(0);
+
+        List<AgentEvent> metricsEvents = harness.eventBus.getHistory("s_metrics").stream()
+                .filter(ev -> "inference_metrics".equals(ev.getType()))
+                .toList();
+        assertThat(metricsEvents).hasSize(2);
+        assertThat(metricsEvents.get(0).getData().get("role")).isEqualTo("ORCHESTRATOR");
+        assertThat(metricsEvents.get(0).getData().get("model")).isEqualTo("devbuddy-orchestrator-128k:latest");
+        assertThat(metricsEvents.get(1).getData().get("role")).isEqualTo("CODER");
+        assertThat(metricsEvents.get(1).getData().get("model")).isEqualTo("devbuddy-coder-128k:latest");
+
+        List<AgentEvent> assistantEvents = harness.eventBus.getHistory("s_metrics").stream()
+                .filter(ev -> "assistant_done".equals(ev.getType()))
+                .toList();
+        assertThat(assistantEvents).hasSize(2);
+        assertThat(assistantEvents.get(0).getData().get("role")).isEqualTo("ORCHESTRATOR");
+        assertThat(assistantEvents.get(0).getData().get("model")).isEqualTo("devbuddy-orchestrator-128k:latest");
+        assertThat(assistantEvents.get(1).getData().get("role")).isEqualTo("CODER");
+        assertThat(assistantEvents.get(1).getData().get("model")).isEqualTo("devbuddy-coder-128k:latest");
+    }
+
+    @Test
+    void supportsUnlimitedIterationsAndPeriodicOrchestratorCheckIn(@TempDir Path workspace) throws Exception {
+        Files.writeString(workspace.resolve("a.txt"), "hello");
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                // 0) Coder iter 1
+                toolResponse("c1", "read_file", "{\"path\":\"a.txt\"}"),
+                // 1) Coder iter 2
+                toolResponse("c2", "read_file", "{\"path\":\"a.txt\"}"),
+                // 2) Orchestrator check-in triggered before Coder iter 3 (interval = 2)
+                textResponse("- Bom progresso. Agora entregue o resumo final."),
+                // 3) Coder iter 3 (receives check-in guidance and finishes)
+                textResponse("Marco finalizado após check-in do Orquestrador.")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        harness.properties.getGoal().setOrchestratorCheckInInterval(2);
+        AgentSession session = new AgentSession("s_checkin", "CheckIn", workspace.toString());
+        session.setModel("coder-model");
+        session.setPlannerModel("planner-model");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator.runIsolatedWorker(
+                session,
+                "worker-m1",
+                "Sys",
+                "Leia a.txt e conclua",
+                false,
+                0, // unlimited iterations
+                true,
+                false,
+                "coder-model",
+                null,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.completedCleanly()).isTrue();
+        assertThat(session.getOrchestratorInferences()).isEqualTo(1);
+        assertThat(session.getCoderInferences()).isEqualTo(3);
+        assertThat(stubLlm.capturedRequests).hasSize(4);
+        assertThat(stubLlm.capturedRequests.get(2).getModel()).isEqualTo("planner-model");
+        assertThat(stubLlm.capturedRequests.get(3).getMessages())
+                .anySatisfy(msg -> {
+                    assertThat(msg.getRole()).isEqualTo("user");
+                    assertThat(msg.getContent()).contains("[CHECK-IN DO ORQUESTRADOR");
+                });
+        assertThat(harness.eventBus.getHistory("s_checkin"))
+                .filteredOn(ev -> "inference_metrics".equals(ev.getType()) && "worker-m1".equals(ev.getAgentName()))
+                .allSatisfy(ev -> assertThat(ev.getData().get("maxIterations")).isEqualTo(0));
     }
 
     @Test
@@ -440,6 +658,66 @@ class AgentOrchestratorTest {
         assertThat(assistantContents).containsExactly("Corrigido e validado com sucesso.");
     }
 
+    @Test
+    void runTurnAttachesImagesToHistoryEventAndTokenEstimate(@TempDir Path workspace) {
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse("Vi a imagem com sucesso.")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s-img", "Vision", workspace.toString());
+        session.setModel("gemma-4-26b-a4b-it");
+
+        String sampleDataUrl = "data:image/png;base64,AAAA";
+        harness.orchestrator.runTurn(session, "Analise esta tela", List.of(sampleDataUrl));
+
+        assertThat(stubLlm.capturedRequests).hasSize(1);
+        assertThat(stubLlm.capturedRequests.getFirst().getMessages().get(1).getImages())
+                .containsExactly(sampleDataUrl);
+        assertThat(harness.eventBus.getHistory("s-img"))
+                .filteredOn(ev -> "user_message".equals(ev.getType()))
+                .first()
+                .satisfies(ev -> assertThat((List<?>) ev.getData().get("images")).hasSize(1));
+
+        TokenEstimator estimator = new TokenEstimator();
+        int textOnly = estimator.estimateTokens(List.of(com.devbuddy.llm.dto.ChatMessage.user("Analise esta tela")));
+        int withImg = estimator.estimateTokens(List.of(
+                com.devbuddy.llm.dto.ChatMessage.userWithImages("Analise esta tela", List.of(sampleDataUrl))));
+        assertThat(withImg).isGreaterThan(textOnly);
+    }
+
+    @Test
+    void repetitionLoopFinishReasonTriggersRecoveryWithoutPollutingHistory(@TempDir Path workspace) {
+        LlmResponse looped = LlmResponse.builder()
+                .content("Let's do the fix. Let's do the fix. Let's do the fix.")
+                .finishReason("repetition_loop")
+                .usage(TokenUsage.builder().promptTokens(100).completionTokens(100).totalTokens(200).build())
+                .build();
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                looped,
+                textResponse("Correção concluída com foco direto.")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s-loop", "LoopRecovery", workspace.toString());
+        session.setModel("devbuddy-coder-128k:latest");
+
+        harness.orchestrator.runTurn(session, "Corrija o serviço");
+
+        assertThat(stubLlm.capturedRequests).hasSize(2);
+        assertThat(stubLlm.capturedRequests.get(1).getMessages())
+                .noneMatch(m -> m.getContent() != null && m.getContent().contains("Let's do the fix."))
+                .anySatisfy(m -> {
+                    assertThat(m.getRole()).isEqualTo("user");
+                    assertThat(m.getContent()).contains("loop de repetição");
+                });
+        assertThat(harness.eventBus.getHistory("s-loop"))
+                .extracting(AgentEvent::getType)
+                .contains("circuit_breaker", "assistant_done");
+        assertThat(session.getHistory().getLast().getContent()).isEqualTo("Correção concluída com foco direto.");
+    }
+
     private String waitForApprovalId(EventBusService bus, String sessionId) {
         long deadline = System.currentTimeMillis() + 5000;
         while (System.currentTimeMillis() < deadline) {
@@ -550,11 +828,17 @@ class AgentOrchestratorTest {
     }
 
     private static class StubLlmClient implements LlmClient {
-        private final Queue<LlmResponse> responses;
+        private final Queue<Object> actions;
         private final List<LlmRequest> capturedRequests = new java.util.ArrayList<>();
 
         StubLlmClient(List<LlmResponse> responses) {
-            this.responses = new ArrayDeque<>(responses);
+            this.actions = new ArrayDeque<>(responses);
+        }
+
+        static StubLlmClient withActions(List<Object> actions) {
+            StubLlmClient client = new StubLlmClient(List.of());
+            client.actions.addAll(actions);
+            return client;
         }
 
         @Override
@@ -570,14 +854,18 @@ class AgentOrchestratorTest {
                 Set<String> knownToolNames
         ) {
             capturedRequests.add(request);
-            LlmResponse next = responses.poll();
-            if (next == null) {
+            Object next = actions.poll();
+            if (next instanceof RuntimeException ex) {
+                throw ex;
+            }
+            LlmResponse response = (LlmResponse) next;
+            if (response == null) {
                 return LlmResponse.builder().content("Sem mais respostas no stub.").build();
             }
-            if (next.getContent() != null && listener != null) {
-                listener.onContentDelta(next.getContent());
+            if (response.getContent() != null && listener != null) {
+                listener.onContentDelta(response.getContent());
             }
-            return next;
+            return response;
         }
     }
 }

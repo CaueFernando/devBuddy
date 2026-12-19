@@ -10,6 +10,7 @@ import com.devbuddy.workspace.GitHubService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -60,9 +61,14 @@ public class SystemController {
             error = e.getMessage();
         }
 
+        String baseUrl = properties.getLlm().getBaseUrl();
+        String runtimeName = detectRuntimeName(baseUrl);
+
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("lmStudioOnline", online);
-        payload.put("baseUrl", properties.getLlm().getBaseUrl());
+        payload.put("llmOnline", online);
+        payload.put("runtimeName", runtimeName);
+        payload.put("baseUrl", baseUrl);
         payload.put("models", models);
         payload.put("defaultModel", properties.getLlm().getDefaultModel());
         payload.put("workerModel", properties.getLlm().getWorkerModel());
@@ -71,11 +77,48 @@ public class SystemController {
         payload.put("defaultWorkspace", properties.getWorkspace().getDefaultPath());
         payload.put("projectsRoot", settingsService.getEffectiveProjectsRoot());
         payload.put("contextWindowTokens", properties.getLlm().getContextWindowTokens());
+        payload.put("compactThresholdRatio", properties.getAgent().getCompactThresholdRatio());
+        payload.put("maxOutputTokens", properties.getLlm().getMaxOutputTokens());
+        payload.put("maxIterationsPerMilestone", properties.getGoal().getMaxIterationsPerMilestone());
+        payload.put("maxAttemptsPerMilestone", properties.getGoal().getMaxAttemptsPerMilestone());
+        payload.put("orchestratorCheckInInterval", properties.getGoal().getOrchestratorCheckInInterval());
+        payload.put("reviewOnlyAtEnd", properties.getGoal().isReviewOnlyAtEnd());
         payload.put("gitAvailable", gitCheckpointService.isGitAvailable());
         payload.put("github", gitHubService.getStatus());
         payload.put("skillsCount", skillService.listSkills().size());
         payload.put("error", error);
         return payload;
+    }
+
+    @GetMapping("/settings")
+    public Map<String, Object> getSettings() {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("contextWindowTokens", properties.getLlm().getContextWindowTokens());
+        payload.put("compactThresholdRatio", properties.getAgent().getCompactThresholdRatio());
+        payload.put("maxOutputTokens", properties.getLlm().getMaxOutputTokens());
+        payload.put("maxIterationsPerMilestone", properties.getGoal().getMaxIterationsPerMilestone());
+        payload.put("maxAttemptsPerMilestone", properties.getGoal().getMaxAttemptsPerMilestone());
+        payload.put("orchestratorCheckInInterval", properties.getGoal().getOrchestratorCheckInInterval());
+        payload.put("reviewOnlyAtEnd", properties.getGoal().isReviewOnlyAtEnd());
+        return payload;
+    }
+
+    @PatchMapping("/settings")
+    public Map<String, Object> updateSettings(@RequestBody UpdateSettingsRequest request) {
+        if (request != null) {
+            settingsService.updateLlmContextSettings(
+                    request.getContextWindowTokens(),
+                    request.getCompactThresholdRatio(),
+                    request.getMaxOutputTokens()
+            );
+            settingsService.updateExecutionSettings(
+                    request.getMaxIterationsPerMilestone(),
+                    request.getMaxAttemptsPerMilestone(),
+                    request.getOrchestratorCheckInInterval(),
+                    request.getReviewOnlyAtEnd()
+            );
+        }
+        return getSettings();
     }
 
     @GetMapping("/skills")
@@ -188,9 +231,33 @@ public class SystemController {
         return candidate;
     }
 
+    private String detectRuntimeName(String baseUrl) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            return "Ollama";
+        }
+        if (baseUrl.contains(":11434")) {
+            return "Ollama";
+        }
+        if (baseUrl.contains(":1234") || baseUrl.contains(":1235")) {
+            return "LM Studio";
+        }
+        return "LLM Local";
+    }
+
     @Data
     public static class CreateDirRequest {
         private String parentPath;
         private String name;
+    }
+
+    @Data
+    public static class UpdateSettingsRequest {
+        private Integer contextWindowTokens;
+        private Double compactThresholdRatio;
+        private Integer maxOutputTokens;
+        private Integer maxIterationsPerMilestone;
+        private Integer maxAttemptsPerMilestone;
+        private Integer orchestratorCheckInInterval;
+        private Boolean reviewOnlyAtEnd;
     }
 }

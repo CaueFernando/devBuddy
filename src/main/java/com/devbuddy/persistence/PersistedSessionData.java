@@ -30,12 +30,16 @@ public class PersistedSessionData {
     private String model;
     private String plannerModel;
     @Builder.Default
-    private AgentMode mode = AgentMode.PLAN_AND_EXECUTE;
+    private AgentMode mode = AgentMode.AUTONOMOUS_GOAL;
     private boolean autoApproveWrites;
     private boolean autoApproveCommands;
     private Boolean webAccessEnabled;
     private int lastPromptTokens;
     private long totalTokensUsed;
+    private Integer orchestratorInferences;
+    private Integer coderInferences;
+    private Long orchestratorTokens;
+    private Long coderTokens;
     private String status;
     private Instant createdAt;
     private Instant updatedAt;

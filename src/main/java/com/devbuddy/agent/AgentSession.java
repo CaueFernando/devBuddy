@@ -26,7 +26,7 @@ public class AgentSession {
     private String workspacePath;
     private String model;
     private String plannerModel;
-    private AgentMode mode = AgentMode.PLAN_AND_EXECUTE;
+    private AgentMode mode = AgentMode.AUTONOMOUS_GOAL;
     private boolean autoApproveWrites = true;
     private boolean autoApproveCommands = false;
     private boolean webAccessEnabled = true;
@@ -37,6 +37,10 @@ public class AgentSession {
 
     private volatile int lastPromptTokens;
     private volatile long totalTokensUsed;
+    private volatile int orchestratorInferences;
+    private volatile int coderInferences;
+    private volatile long orchestratorTokens;
+    private volatile long coderTokens;
     private volatile Status status = Status.IDLE;
     private volatile CancellationToken activeCancellation;
     private final Instant createdAt = Instant.now();
@@ -65,6 +69,18 @@ public class AgentSession {
     public void addMessage(ChatMessage message) {
         synchronized (history) {
             history.add(message);
+        }
+        this.updatedAt = Instant.now();
+    }
+
+    public synchronized void recordInference(String role, long tokens) {
+        long safeTokens = Math.max(0L, tokens);
+        if ("ORCHESTRATOR".equalsIgnoreCase(role)) {
+            this.orchestratorInferences++;
+            this.orchestratorTokens += safeTokens;
+        } else {
+            this.coderInferences++;
+            this.coderTokens += safeTokens;
         }
         this.updatedAt = Instant.now();
     }

@@ -41,10 +41,19 @@ public class ToolRegistry {
     }
 
     public List<ToolSpec> getToolSpecs(boolean readOnlyOnly, boolean allowDelegation, boolean allowWeb) {
+        return getToolSpecs(readOnlyOnly, allowDelegation, allowWeb, !readOnlyOnly);
+    }
+
+    public List<ToolSpec> getToolSpecs(
+            boolean readOnlyOnly,
+            boolean allowDelegation,
+            boolean allowWeb,
+            boolean allowPlanUpdates
+    ) {
         return toolsByName.values().stream()
                 .filter(tool -> !readOnlyOnly || tool.isReadOnly())
                 .filter(tool -> allowDelegation || !"delegate_subagent".equals(tool.getName()))
-                .filter(tool -> !readOnlyOnly || !"update_plan".equals(tool.getName()))
+                .filter(tool -> (allowPlanUpdates && !readOnlyOnly) || !"update_plan".equals(tool.getName()))
                 .filter(tool -> allowWeb || !tool.isWebTool())
                 .map(AgentTool::toToolSpec)
                 .toList();
@@ -55,10 +64,19 @@ public class ToolRegistry {
     }
 
     public Set<String> getToolNames(boolean readOnlyOnly, boolean allowDelegation, boolean allowWeb) {
+        return getToolNames(readOnlyOnly, allowDelegation, allowWeb, !readOnlyOnly);
+    }
+
+    public Set<String> getToolNames(
+            boolean readOnlyOnly,
+            boolean allowDelegation,
+            boolean allowWeb,
+            boolean allowPlanUpdates
+    ) {
         return toolsByName.values().stream()
                 .filter(tool -> !readOnlyOnly || tool.isReadOnly())
                 .filter(tool -> allowDelegation || !"delegate_subagent".equals(tool.getName()))
-                .filter(tool -> !readOnlyOnly || !"update_plan".equals(tool.getName()))
+                .filter(tool -> (allowPlanUpdates && !readOnlyOnly) || !"update_plan".equals(tool.getName()))
                 .filter(tool -> allowWeb || !tool.isWebTool())
                 .map(AgentTool::getName)
                 .collect(Collectors.toSet());

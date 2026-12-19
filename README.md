@@ -34,19 +34,14 @@ O **DevBuddy** é um orquestrador de desenvolvimento assistido por IA **100% loc
 
 ---
 
-## Configuração Recomendada no LM Studio (RTX 3090 — 24 GB VRAM + 64 GB RAM)
+## Configuração Recomendada no Ollama (RTX 3090 — 24 GB VRAM)
 
-Dupla recomendada da família **Google Gemma 4** (Apache 2.0, *thinking mode* e *tool calling* nativo):
+Dupla configurada por padrão via API OpenAI-compatível do **Ollama** (`http://localhost:11434/v1`):
 
-- **Orquestrador (Arquiteto / Revisor):** `Gemma 4 31B` (`Q4_K_M` ~19,5 GB na VRAM ou `Q6_K` com offload parcial na RAM de 64 GB).
-- **Dev (Worker):** `Gemma 4 26B-A4B` MoE (`Q4_K_M` ~16,5 GB — ativa apenas ~3,8B por token, muito rápido para iterações agênticas com 32k+ de contexto).
-- **Opções de execução:**
-  - *Swap automático (JIT loading)* no LM Studio na mesma porta (`http://localhost:1235/v1`); ou
-  - Dois servidores `llama-server` simultâneos configurando `devbuddy.llm.planner-base-url` para o `31B` (em RAM/CPU ou offload pesado) e `devbuddy.llm.base-url` para o `26B-A4B` na 3090.
-- **Context Length:** `32768` (alinhado com `devbuddy.llm.context-window-tokens` no `application.yml`).
-- **Flash Attention:** **Ativado**.
-- **K/V Cache Quantization:** `Q8_0`.
-- **Local Server:** porta configurada no `application.yml` (`http://localhost:1235/v1`).
+- **Orquestrador (Arquiteto / Revisor):** `devbuddy-orchestrator:latest` (`num_ctx 16384`).
+- **Dev (Worker):** `devbuddy-coder:latest` (`num_ctx 32768`, alinhado com `devbuddy.llm.context-window-tokens` no `application.yml`).
+- **Dica de VRAM/Performance no Windows:** ative as variáveis `OLLAMA_FLASH_ATTENTION=1` e `OLLAMA_KV_CACHE_TYPE=q8_0`.
+- **Abertura automática do navegador:** controlada por `devbuddy.browser.auto-open: true` (abre `http://localhost:8080` automaticamente ao iniciar o JAR; nunca abre durante `mvn test`).
 
 ---
 

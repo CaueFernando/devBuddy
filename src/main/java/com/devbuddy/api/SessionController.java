@@ -99,7 +99,7 @@ public class SessionController {
             session.setWorkspacePath(Path.of(request.getWorkspacePath().trim()).toAbsolutePath().normalize().toString());
         }
         if (request.getMode() != null) {
-            session.setMode(request.getMode());
+            session.setMode(SessionManager.normalizeMode(request.getMode()));
         }
         if (request.getAutoApproveWrites() != null) {
             session.setAutoApproveWrites(request.getAutoApproveWrites());
@@ -124,12 +124,17 @@ public class SessionController {
     @PostMapping("/{id}/messages")
     public Map<String, Object> submitMessage(@PathVariable String id, @RequestBody SubmitMessageRequest request) {
         String prompt = request == null ? null : request.getMessage();
+        List<String> images = request == null || request.getImages() == null ? List.of() : request.getImages();
         AgentSession session = sessionManager.getRequiredSession(id);
-        if (prompt != null && !prompt.isBlank() && session.getTitle().startsWith("Sessão ")) {
-            String trimmed = prompt.trim().replaceAll("\\s+", " ");
-            session.setTitle(trimmed.length() > 48 ? trimmed.substring(0, 48) + "..." : trimmed);
+        if (session.getTitle().startsWith("Sessão ")) {
+            if (prompt != null && !prompt.isBlank()) {
+                String trimmed = prompt.trim().replaceAll("\\s+", " ");
+                session.setTitle(trimmed.length() > 48 ? trimmed.substring(0, 48) + "..." : trimmed);
+            } else if (!images.isEmpty()) {
+                session.setTitle("Imagem anexada");
+            }
         }
-        sessionManager.submitMessage(id, prompt);
+        sessionManager.submitMessage(id, prompt, images);
         return Map.of("accepted", true, "sessionId", id);
     }
 
@@ -208,6 +213,10 @@ public class SessionController {
         summary.setWebAccessEnabled(session.isWebAccessEnabled());
         summary.setLastPromptTokens(session.getLastPromptTokens());
         summary.setTotalTokensUsed(session.getTotalTokensUsed());
+        summary.setOrchestratorInferences(session.getOrchestratorInferences());
+        summary.setCoderInferences(session.getCoderInferences());
+        summary.setOrchestratorTokens(session.getOrchestratorTokens());
+        summary.setCoderTokens(session.getCoderTokens());
         summary.setContextWindowTokens(contextWindowTokens);
         summary.setStatus(session.getStatus().name());
         summary.setPlan(session.getPlan());
@@ -243,6 +252,7 @@ public class SessionController {
     @Data
     public static class SubmitMessageRequest {
         private String message;
+        private List<String> images;
     }
 
     @Data
@@ -265,6 +275,10 @@ public class SessionController {
         private boolean webAccessEnabled;
         private int lastPromptTokens;
         private long totalTokensUsed;
+        private int orchestratorInferences;
+        private int coderInferences;
+        private long orchestratorTokens;
+        private long coderTokens;
         private int contextWindowTokens;
         private String status;
         private List<PlanStep> plan;

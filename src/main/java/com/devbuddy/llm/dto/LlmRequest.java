@@ -30,6 +30,9 @@ public class LlmRequest {
 
     private Double temperature;
 
+    @JsonProperty("top_p")
+    private Double topP;
+
     @JsonProperty("max_tokens")
     private Integer maxTokens;
 

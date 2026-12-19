@@ -37,5 +37,8 @@ class SkillServiceTest {
                 .contains("Java 25 Skill")
                 .contains("Web UI Skill")
                 .doesNotContain("Rust CLI Skill");
+
+        String emuBlock = service.buildRelevantSkillsBlock(workspaceDir, "Crie uma plataforma de emulador de SNES");
+        assertThat(emuBlock).contains("Web UI Skill");
     }
 }

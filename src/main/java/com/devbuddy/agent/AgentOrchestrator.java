@@ -2,6 +2,7 @@ package com.devbuddy.agent;
 
 import com.devbuddy.config.DevBuddyProperties;
 import com.devbuddy.llm.LlmClient;
+import com.devbuddy.llm.LlmClientException;
 import com.devbuddy.llm.LlmStreamListener;
 import com.devbuddy.llm.dto.ChatMessage;
 import com.devbuddy.llm.dto.LlmRequest;
@@ -68,11 +69,21 @@ public class AgentOrchestrator implements SubagentRunner {
     private final AtomicInteger subagentCounter = new AtomicInteger(0);
 
     public void runTurn(AgentSession session, String userPrompt) {
+        runTurn(session, userPrompt, List.of());
+    }
+
+    public void runTurn(AgentSession session, String userPrompt, List<String> images) {
         CancellationToken cancel = new CancellationToken();
         session.setActiveCancellation(cancel);
         setSessionStatus(session, AgentSession.Status.RUNNING);
 
-        eventBusService.emit(session.getId(), "main", "user_message", Map.of("content", userPrompt));
+        List<String> safeImages = images == null ? List.of() : List.copyOf(images);
+        Map<String, Object> userEventData = new LinkedHashMap<>();
+        userEventData.put("content", userPrompt);
+        if (!safeImages.isEmpty()) {
+            userEventData.put("images", safeImages);
+        }
+        eventBusService.emit(session.getId(), "main", "user_message", userEventData);
 
         try {
             String model = resolveModel(session);
@@ -90,7 +101,7 @@ public class AgentOrchestrator implements SubagentRunner {
                 currentHistory.set(0, ChatMessage.system(expectedSystemPrompt));
                 session.replaceHistory(currentHistory);
             }
-            session.addMessage(ChatMessage.user(userPrompt));
+            session.addMessage(ChatMessage.userWithImages(userPrompt, safeImages));
 
             List<ToolSpec> toolSpecs = toolRegistry.getToolSpecs(false, true, session.isWebAccessEnabled());
             Set<String> knownTools = toolRegistry.getToolNames(false, true, session.isWebAccessEnabled());
@@ -163,8 +174,8 @@ public class AgentOrchestrator implements SubagentRunner {
         subHistory.add(ChatMessage.user(userContent));
 
         String model = resolveModel(parentSession);
-        List<ToolSpec> toolSpecs = toolRegistry.getToolSpecs(readOnly, allowDelegation, parentSession.isWebAccessEnabled());
-        Set<String> knownTools = toolRegistry.getToolNames(readOnly, allowDelegation, parentSession.isWebAccessEnabled());
+        List<ToolSpec> toolSpecs = toolRegistry.getToolSpecs(readOnly, allowDelegation, parentSession.isWebAccessEnabled(), false);
+        Set<String> knownTools = toolRegistry.getToolNames(readOnly, allowDelegation, parentSession.isWebAccessEnabled(), false);
 
         String summary = executeLoopInternal(
                 parentSession,
@@ -238,15 +249,45 @@ public class AgentOrchestrator implements SubagentRunner {
             String baseUrlOverride,
             CancellationToken cancel
     ) {
+        return runIsolatedWorker(
+                session,
+                agentName,
+                systemPrompt,
+                taskPrompt,
+                readOnly,
+                maxIterations,
+                forceAutoApprove,
+                strictTestsRequired,
+                modelOverride,
+                baseUrlOverride,
+                List.of(),
+                cancel
+        );
+    }
+
+    public WorkerOutcome runIsolatedWorker(
+            AgentSession session,
+            String agentName,
+            String systemPrompt,
+            String taskPrompt,
+            boolean readOnly,
+            int maxIterations,
+            boolean forceAutoApprove,
+            boolean strictTestsRequired,
+            String modelOverride,
+            String baseUrlOverride,
+            List<String> initialImages,
+            CancellationToken cancel
+    ) {
         String model = (modelOverride != null && !modelOverride.isBlank())
                 ? modelOverride.trim()
                 : resolveWorkerModel(session);
         List<ChatMessage> isolatedHistory = new ArrayList<>();
         isolatedHistory.add(ChatMessage.system(systemPrompt));
-        isolatedHistory.add(ChatMessage.user(taskPrompt));
+        isolatedHistory.add(ChatMessage.userWithImages(taskPrompt, initialImages));
 
-        List<ToolSpec> toolSpecs = toolRegistry.getToolSpecs(readOnly, false, session.isWebAccessEnabled());
-        Set<String> knownTools = toolRegistry.getToolNames(readOnly, false, session.isWebAccessEnabled());
+        List<ToolSpec> toolSpecs = toolRegistry.getToolSpecs(readOnly, false, session.isWebAccessEnabled(), false);
+        Set<String> knownTools = toolRegistry.getToolNames(readOnly, false, session.isWebAccessEnabled(), false);
 
         return executeLoopInternal(
                 session,
@@ -280,8 +321,18 @@ public class AgentOrchestrator implements SubagentRunner {
             boolean strictTestsRequired,
             CancellationToken cancel
     ) {
-        int maxIterations = Math.max(1, maxIterationsOverride);
+        boolean unlimitedIterations = maxIterationsOverride <= 0;
+        int maxIterations = unlimitedIterations ? Integer.MAX_VALUE : maxIterationsOverride;
+        int displayMaxIterations = unlimitedIterations ? 0 : maxIterations;
         int maxConsecutiveErrors = Math.max(1, properties.getAgent().getMaxConsecutiveErrors());
+        int checkInInterval = properties.getGoal().getOrchestratorCheckInInterval();
+        int lastCheckInIteration = 0;
+        String agentRole = resolveAgentRole(agentName);
+        String safeModel = model == null ? "" : model;
+        boolean eligibleForCheckIn = "CODER".equals(agentRole)
+                && !isMainSession
+                && checkInInterval > 0
+                && !agentName.startsWith("subagent-");
 
         int consecutiveErrors = 0;
         boolean circuitBreakerTriggered = false;
@@ -304,11 +355,44 @@ public class AgentOrchestrator implements SubagentRunner {
                         OperationCategory.COMPACTING,
                         "Compactando histórico para liberar contexto/VRAM...",
                         iteration,
-                        maxIterations,
+                        displayMaxIterations,
                         model
                 );
                 contextCompactor.compact(session, model, cancel);
                 workingHistory = session.snapshotHistory();
+            } else if (!isMainSession && contextCompactor.shouldCompactHistory(workingHistory, session.getLastPromptTokens())) {
+                emitOperationStatus(
+                        session.getId(),
+                        agentName,
+                        OperationCategory.COMPACTING,
+                        "Compactando histórico do marco para liberar contexto/VRAM...",
+                        iteration,
+                        displayMaxIterations,
+                        model
+                );
+                List<ChatMessage> compacted = contextCompactor.compactHistory(session, agentName, workingHistory, model, cancel);
+                if (compacted != null) {
+                    workingHistory = compacted;
+                }
+            }
+
+            if (eligibleForCheckIn) {
+                int completedSinceCheckIn = (iteration - 1) - lastCheckInIteration;
+                boolean periodicDue = completedSinceCheckIn >= checkInInterval;
+                boolean stuckErrorDue = consecutiveErrors >= 2
+                        && completedSinceCheckIn >= Math.max(4, checkInInterval / 2);
+                if (periodicDue || stuckErrorDue) {
+                    String guidance = runOrchestratorCheckIn(
+                            session, agentName, workingHistory, iteration, displayMaxIterations, stuckErrorDue, cancel);
+                    lastCheckInIteration = iteration - 1;
+                    if (guidance != null && !guidance.isBlank()) {
+                        workingHistory.add(ChatMessage.user(
+                                "[CHECK-IN DO ORQUESTRADOR — iteração " + iteration + "]\n"
+                                        + guidance.trim()
+                                        + "\n\nAplique essa orientação diretamente na próxima ação."
+                        ));
+                    }
+                }
             }
 
             emitOperationStatus(
@@ -317,7 +401,7 @@ public class AgentOrchestrator implements SubagentRunner {
                     OperationCategory.INFERENCE,
                     "Consultando " + model + "...",
                     iteration,
-                    maxIterations,
+                    displayMaxIterations,
                     model
             );
 
@@ -326,25 +410,133 @@ public class AgentOrchestrator implements SubagentRunner {
                     .messages(workingHistory)
                     .tools(toolSpecs)
                     .temperature(properties.getLlm().getTemperature())
+                    .topP(properties.getLlm().getTopP())
                     .maxTokens(properties.getLlm().getMaxOutputTokens())
                     .stream(true)
                     .baseUrlOverride(baseUrlOverride)
                     .build();
 
-            LlmResponse response = callLlmWithGpuSemaphore(
-                    session, agentName, request, knownTools, iteration, maxIterations, cancel);
+            LlmResponse response;
+            long inferenceStartNanos = System.nanoTime();
+            try {
+                response = callLlmWithGpuSemaphore(
+                        session, agentName, agentRole, request, knownTools, iteration, displayMaxIterations, cancel);
+            } catch (LlmClientException ex) {
+                if (!isRecoverableToolParseError(ex)) {
+                    throw ex;
+                }
+                long errDurationMs = Math.max(0L, (System.nanoTime() - inferenceStartNanos) / 1_000_000L);
+                recordAndEmitInference(
+                        session, agentName, agentRole, safeModel, iteration, displayMaxIterations,
+                        errDurationMs, 0, 0, "error"
+                );
+                log.warn("Recoverable LLM tool-call JSON parse error in session {} ({}): {}",
+                        session.getId(), agentName, ex.getMessage());
+                consecutiveErrors++;
+                if (consecutiveErrors >= maxConsecutiveErrors && circuitBreakerTriggered) {
+                    String stopMessage = "Execução interrompida pelo circuit breaker após "
+                            + consecutiveErrors + " erros consecutivos de JSON inválido em chamadas de ferramenta.";
+                    workingHistory.add(ChatMessage.assistant(stopMessage));
+                    if (isMainSession) {
+                        session.replaceHistory(workingHistory);
+                    }
+                    eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
+                            "content", stopMessage,
+                            "role", agentRole,
+                            "model", safeModel
+                    ));
+                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed);
+                }
+                if (consecutiveErrors >= maxConsecutiveErrors) {
+                    circuitBreakerTriggered = true;
+                }
+                emitOperationStatus(
+                        session.getId(),
+                        agentName,
+                        OperationCategory.RECOVERY,
+                        "Servidor LLM rejeitou JSON inválido de ferramenta; solicitando reenvio...",
+                        iteration,
+                        displayMaxIterations,
+                        model
+                );
+                eventBusService.emit(session.getId(), agentName, "circuit_breaker", Map.of(
+                        "consecutiveErrors", consecutiveErrors,
+                        "message", "Servidor LLM rejeitou argumentos JSON inválidos na chamada de ferramenta; solicitando reenvio em JSON estrito."
+                ));
+                workingHistory.add(ChatMessage.user(
+                        "[SISTEMA] Sua última chamada de ferramenta falhou no parser do servidor LLM porque os argumentos não eram JSON válido. "
+                                + "Reenvie a ação usando JSON estrito (todas as chaves e strings entre aspas duplas \"...\", sem chaves sem aspas nem vírgulas sobrando) "
+                                + "ou responda em texto."
+                ));
+                if (isMainSession) {
+                    session.replaceHistory(workingHistory);
+                }
+                continue;
+            }
             cancel.throwIfCancelled();
 
-            updateTokenMetrics(session, workingHistory, response, isMainSession);
+            long inferenceDurationMs = Math.max(0L, (System.nanoTime() - inferenceStartNanos) / 1_000_000L);
+            int[] usedTokens = updateTokenMetrics(session, workingHistory, response, isMainSession);
+            recordAndEmitInference(
+                    session,
+                    agentName,
+                    agentRole,
+                    safeModel,
+                    iteration,
+                    displayMaxIterations,
+                    inferenceDurationMs,
+                    usedTokens[0],
+                    usedTokens[1],
+                    response.getFinishReason()
+            );
 
             if (response.getReasoning() != null && !response.getReasoning().isBlank()) {
                 eventBusService.emit(session.getId(), agentName, "reasoning_done", Map.of(
-                        "reasoning", response.getReasoning()
+                        "reasoning", response.getReasoning(),
+                        "role", agentRole,
+                        "model", safeModel
                 ));
             }
 
             List<ToolCall> toolCalls = response.getToolCalls() == null ? List.of() : response.getToolCalls();
             if (toolCalls.isEmpty()) {
+                if ("repetition_loop".equals(response.getFinishReason())) {
+                    if (stallNudges < 2 && iteration < maxIterations) {
+                        stallNudges++;
+                        emitOperationStatus(
+                                session.getId(),
+                                agentName,
+                                OperationCategory.RECOVERY,
+                                "Loop de repetição detectado no raciocínio; redirecionando...",
+                                iteration,
+                                displayMaxIterations,
+                                model
+                        );
+                        eventBusService.emit(session.getId(), agentName, "circuit_breaker", Map.of(
+                                "consecutiveErrors", stallNudges,
+                                "message", "Loop de repetição detectado e interrompido automaticamente; retomando com foco direto."
+                        ));
+                        workingHistory.add(ChatMessage.user(
+                                "[SISTEMA] Seu raciocínio entrou em loop de repetição e foi interrompido automaticamente. "
+                                        + "Não repita verificações anteriores: chame imediatamente a próxima ferramenta necessária ou entregue a resposta final."
+                        ));
+                        if (isMainSession) {
+                            session.replaceHistory(workingHistory);
+                        }
+                        continue;
+                    }
+                    String stopMessage = "Execução interrompida pelo circuit breaker após múltiplos loops de repetição no modelo.";
+                    workingHistory.add(ChatMessage.assistant(stopMessage));
+                    if (isMainSession) {
+                        session.replaceHistory(workingHistory);
+                    }
+                    eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
+                            "content", stopMessage,
+                            "role", agentRole,
+                            "model", safeModel
+                    ));
+                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed);
+                }
                 lastAnswer = response.getContent() == null ? "" : response.getContent();
                 if (isStalledHandoff(lastAnswer, lastEmittedAssistantText)
                         && stallNudges < 2
@@ -356,7 +548,7 @@ public class AgentOrchestrator implements SubagentRunner {
                             OperationCategory.RECOVERY,
                             "Continuando execução após resposta sem chamada de ferramenta...",
                             iteration,
-                            maxIterations,
+                            displayMaxIterations,
                             model
                     );
                     if (!lastAnswer.isBlank()) {
@@ -383,7 +575,7 @@ public class AgentOrchestrator implements SubagentRunner {
                             OperationCategory.RECOVERY,
                             "Verificação obrigatória pendente antes de concluir...",
                             iteration,
-                            maxIterations,
+                            displayMaxIterations,
                             model
                     );
                     if (!lastAnswer.isBlank()) {
@@ -409,7 +601,9 @@ public class AgentOrchestrator implements SubagentRunner {
                     session.replaceHistory(workingHistory);
                 }
                 eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
-                        "content", lastAnswer
+                        "content", lastAnswer,
+                        "role", agentRole,
+                        "model", safeModel
                 ));
                 return new WorkerOutcome(true, false, false, lastAnswer, verifiedCommandPassed);
             }
@@ -428,7 +622,9 @@ public class AgentOrchestrator implements SubagentRunner {
             if (response.getContent() != null && !response.getContent().isBlank()) {
                 lastEmittedAssistantText = response.getContent();
                 eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
-                        "content", response.getContent()
+                        "content", response.getContent(),
+                        "role", agentRole,
+                        "model", safeModel
                 ));
             }
 
@@ -468,7 +664,9 @@ public class AgentOrchestrator implements SubagentRunner {
                             "category", opInfo.category().name(),
                             "categoryLabel", opInfo.categoryLabel(),
                             "icon", opInfo.icon(),
-                            "summary", opInfo.summary()
+                            "summary", opInfo.summary(),
+                            "role", agentRole,
+                            "model", safeModel
                     ));
                     Map<String, Object> skippedData = new LinkedHashMap<>();
                     skippedData.put("toolCallId", callId);
@@ -480,6 +678,8 @@ public class AgentOrchestrator implements SubagentRunner {
                     skippedData.put("icon", opInfo.icon());
                     skippedData.put("summary", opInfo.summary());
                     skippedData.put("durationMs", 0L);
+                    skippedData.put("role", agentRole);
+                    skippedData.put("model", safeModel);
                     eventBusService.emit(session.getId(), agentName, "tool_finished", skippedData);
                     continue;
                 }
@@ -490,7 +690,7 @@ public class AgentOrchestrator implements SubagentRunner {
                         opInfo.category(),
                         opInfo.summary(),
                         iteration,
-                        maxIterations,
+                        displayMaxIterations,
                         model
                 );
 
@@ -501,7 +701,9 @@ public class AgentOrchestrator implements SubagentRunner {
                         "category", opInfo.category().name(),
                         "categoryLabel", opInfo.categoryLabel(),
                         "icon", opInfo.icon(),
-                        "summary", opInfo.summary()
+                        "summary", opInfo.summary(),
+                        "role", agentRole,
+                        "model", safeModel
                 ));
 
                 long startNanos = System.nanoTime();
@@ -513,7 +715,7 @@ public class AgentOrchestrator implements SubagentRunner {
                         rawArgs,
                         opInfo,
                         iteration,
-                        maxIterations,
+                        displayMaxIterations,
                         model,
                         knownTools,
                         forceAutoApprove,
@@ -561,6 +763,8 @@ public class AgentOrchestrator implements SubagentRunner {
                 finishedData.put("icon", opInfo.icon());
                 finishedData.put("summary", opInfo.summary());
                 finishedData.put("durationMs", durationMs);
+                finishedData.put("role", agentRole);
+                finishedData.put("model", safeModel);
                 if (result.diff() != null && !result.diff().isBlank()) {
                     finishedData.put("diff", result.diff());
                 }
@@ -616,7 +820,7 @@ public class AgentOrchestrator implements SubagentRunner {
                                 OperationCategory.RECOVERY,
                                 "Reavaliando estratégia após erros consecutivos...",
                                 iteration,
-                                maxIterations,
+                                displayMaxIterations,
                                 model
                         );
                         eventBusService.emit(session.getId(), agentName, "circuit_breaker", Map.of(
@@ -636,7 +840,9 @@ public class AgentOrchestrator implements SubagentRunner {
                             session.replaceHistory(workingHistory);
                         }
                         eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
-                                "content", stopMessage
+                                "content", stopMessage,
+                                "role", agentRole,
+                                "model", safeModel
                         ));
                         return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed);
                     }
@@ -655,9 +861,114 @@ public class AgentOrchestrator implements SubagentRunner {
             session.replaceHistory(workingHistory);
         }
         eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
-                "content", limitMessage
+                "content", limitMessage,
+                "role", agentRole,
+                "model", safeModel
         ));
         return new WorkerOutcome(false, false, true, lastAnswer.isBlank() ? limitMessage : lastAnswer, verifiedCommandPassed);
+    }
+
+    private String runOrchestratorCheckIn(
+            AgentSession session,
+            String workerAgentName,
+            List<ChatMessage> workingHistory,
+            int iteration,
+            int displayMaxIterations,
+            boolean stuckErrorDue,
+            CancellationToken cancel
+    ) {
+        String plannerModel = resolvePlannerModel(session);
+        String plannerBaseUrl = resolvePlannerBaseUrl();
+        Path workspaceRoot = Path.of(session.getWorkspacePath()).toAbsolutePath().normalize();
+        String taskSummary = (workingHistory.size() > 1 && workingHistory.get(1).getContent() != null)
+                ? workingHistory.get(1).getContent()
+                : "";
+        if (taskSummary.length() > 1200) {
+            taskSummary = taskSummary.substring(0, 1200) + "...";
+        }
+        String skillsBlock = skillService.buildRelevantSkillsBlock(workspaceRoot, taskSummary);
+
+        StringBuilder recentTranscript = new StringBuilder();
+        int start = Math.max(2, workingHistory.size() - 8);
+        for (int i = start; i < workingHistory.size(); i++) {
+            ChatMessage m = workingHistory.get(i);
+            String role = m.getRole() == null ? "msg" : m.getRole();
+            String text = m.getContent() == null ? "" : m.getContent().replaceAll("\\s+", " ").trim();
+            if (text.length() > 450) {
+                text = text.substring(0, 450) + "...";
+            }
+            if (m.getName() != null && !m.getName().isBlank()) {
+                recentTranscript.append("[").append(role).append(":").append(m.getName()).append("] ");
+            } else {
+                recentTranscript.append("[").append(role).append("] ");
+            }
+            recentTranscript.append(text).append("\n");
+        }
+
+        String checkInTask = """
+                Motivo do check-in: %s (iteração %d de %s do agente `%s`).
+
+                Objetivo do marco:
+                %s
+
+                Últimos passos/saídas do Coder:
+                %s
+                """.formatted(
+                stuckErrorDue ? "erros consecutivos no Coder" : "supervisão periódica do Orquestrador",
+                iteration,
+                displayMaxIterations <= 0 ? "∞" : String.valueOf(displayMaxIterations),
+                workerAgentName,
+                taskSummary,
+                recentTranscript.toString().trim()
+        );
+
+        WorkerOutcome checkInOutcome = runIsolatedWorker(
+                session,
+                "orchestrator-checkin-" + workerAgentName,
+                systemPromptBuilder.buildCheckInOrchestratorPrompt(workspaceRoot.toString(), skillsBlock),
+                checkInTask,
+                true,
+                5,
+                true,
+                false,
+                plannerModel,
+                plannerBaseUrl,
+                cancel
+        );
+        return checkInOutcome.finalAnswer();
+    }
+
+    static String resolveAgentRole(String agentName) {
+        if (agentName == null || agentName.isBlank()) {
+            return "CODER";
+        }
+        String lower = agentName.trim().toLowerCase();
+        if (lower.equals("architect")
+                || lower.startsWith("architect-")
+                || lower.startsWith("reviewer")
+                || lower.equals("planner")
+                || lower.startsWith("planner-")
+                || lower.equals("orchestrator")
+                || lower.startsWith("orchestrator-")) {
+            return "ORCHESTRATOR";
+        }
+        return "CODER";
+    }
+
+    static boolean isRecoverableToolParseError(LlmClientException ex) {
+        if (ex == null || (ex.getStatusCode() != 500 && ex.getStatusCode() != 400)) {
+            return false;
+        }
+        String msg = ex.getMessage();
+        if (msg == null) {
+            return false;
+        }
+        String lower = msg.toLowerCase();
+        return lower.contains("invalid arguments in call to tool")
+                || lower.contains("repair failed to produce valid json")
+                || lower.contains("failed to parse tool call")
+                || (lower.contains("tool") && lower.contains("invalid character"))
+                || (lower.contains("tool_call") && lower.contains("json"));
     }
 
     private ToolResult executeSingleToolCall(
@@ -760,6 +1071,7 @@ public class AgentOrchestrator implements SubagentRunner {
     private LlmResponse callLlmWithGpuSemaphore(
             AgentSession session,
             String agentName,
+            String agentRole,
             LlmRequest request,
             Set<String> knownTools,
             int iteration,
@@ -804,7 +1116,11 @@ public class AgentOrchestrator implements SubagentRunner {
 
                 @Override
                 public void onReasoningDelta(String delta) {
-                    eventBusService.emit(session.getId(), agentName, "reasoning_delta", Map.of("delta", delta));
+                    eventBusService.emit(session.getId(), agentName, "reasoning_delta", Map.of(
+                            "delta", delta,
+                            "role", agentRole,
+                            "model", modelName
+                    ));
                 }
 
                 @Override
@@ -860,17 +1176,28 @@ public class AgentOrchestrator implements SubagentRunner {
         List<ModelInfo> models = llmClient.listModels();
         if (models.isEmpty()) {
             throw new IllegalStateException(
-                    "Nenhum modelo carregado no servidor LLM (" + properties.getLlm().getBaseUrl()
-                            + "). Carregue um modelo no LM Studio ou selecione um modelo na interface."
+                    "Nenhum modelo disponível no Ollama / servidor LLM (" + properties.getLlm().getBaseUrl()
+                            + "). Baixe/carregue um modelo ou selecione um modelo na interface."
             );
         }
         String selected = models.stream()
                 .map(ModelInfo::getId)
-                .filter(id -> {
-                    String lower = id.toLowerCase();
-                    return lower.contains("gemma-4-26b") || lower.contains("26b-a4b");
-                })
+                .filter(id -> id.toLowerCase().contains("devbuddy-coder"))
                 .findFirst()
+                .or(() -> models.stream()
+                        .map(ModelInfo::getId)
+                        .filter(id -> {
+                            String lower = id.toLowerCase();
+                            return lower.contains("qwen3-coder") || lower.contains("qwen2.5-coder");
+                        })
+                        .findFirst())
+                .or(() -> models.stream()
+                        .map(ModelInfo::getId)
+                        .filter(id -> {
+                            String lower = id.toLowerCase();
+                            return lower.contains("gemma-4-26b") || lower.contains("26b-a4b");
+                        })
+                        .findFirst())
                 .or(() -> models.stream()
                         .map(ModelInfo::getId)
                         .filter(id -> id.toLowerCase().contains("gemma"))
@@ -893,11 +1220,15 @@ public class AgentOrchestrator implements SubagentRunner {
                 List<ModelInfo> models = llmClient.listModels();
                 String preferred = models.stream()
                         .map(ModelInfo::getId)
-                        .filter(id -> {
-                            String lower = id.toLowerCase();
-                            return lower.contains("gemma-4-31b") || lower.contains("31b");
-                        })
+                        .filter(id -> id.toLowerCase().contains("devbuddy-orchestrator"))
                         .findFirst()
+                        .or(() -> models.stream()
+                                .map(ModelInfo::getId)
+                                .filter(id -> {
+                                    String lower = id.toLowerCase();
+                                    return lower.contains("gemma-4-31b") || lower.contains("31b");
+                                })
+                                .findFirst())
                         .orElse(null);
                 if (preferred != null) {
                     return preferred;
@@ -914,7 +1245,7 @@ public class AgentOrchestrator implements SubagentRunner {
         return (baseUrl != null && !baseUrl.isBlank()) ? baseUrl.trim() : null;
     }
 
-    private void updateTokenMetrics(
+    private int[] updateTokenMetrics(
             AgentSession session,
             List<ChatMessage> history,
             LlmResponse response,
@@ -939,6 +1270,39 @@ public class AgentOrchestrator implements SubagentRunner {
                     "totalTokensUsed", session.getTotalTokensUsed()
             ));
         }
+        return new int[]{promptTokens, completionTokens};
+    }
+
+    private void recordAndEmitInference(
+            AgentSession session,
+            String agentName,
+            String agentRole,
+            String model,
+            int iteration,
+            int maxIterations,
+            long durationMs,
+            int promptTokens,
+            int completionTokens,
+            String finishReason
+    ) {
+        int totalTokens = Math.max(0, promptTokens) + Math.max(0, completionTokens);
+        session.recordInference(agentRole, totalTokens);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("role", agentRole);
+        payload.put("model", model == null ? "" : model);
+        payload.put("iteration", iteration);
+        payload.put("maxIterations", maxIterations);
+        payload.put("durationMs", durationMs);
+        payload.put("promptTokens", Math.max(0, promptTokens));
+        payload.put("completionTokens", Math.max(0, completionTokens));
+        payload.put("totalTokens", totalTokens);
+        payload.put("status", finishReason == null || finishReason.isBlank() ? "ok" : finishReason);
+        payload.put("orchestratorInferences", session.getOrchestratorInferences());
+        payload.put("coderInferences", session.getCoderInferences());
+        payload.put("orchestratorTokens", session.getOrchestratorTokens());
+        payload.put("coderTokens", session.getCoderTokens());
+        eventBusService.emit(session.getId(), agentName, "inference_metrics", payload);
     }
 
     private String truncateToolOutput(String output) {
@@ -974,6 +1338,7 @@ public class AgentOrchestrator implements SubagentRunner {
         payload.put("iteration", iteration);
         payload.put("maxIterations", maxIterations);
         payload.put("model", model == null ? "" : model);
+        payload.put("role", resolveAgentRole(agentName));
         eventBusService.emit(sessionId, agentName, "operation_status", payload);
     }
 
