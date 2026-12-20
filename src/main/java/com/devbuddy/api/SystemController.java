@@ -84,6 +84,7 @@ public class SystemController {
         payload.put("maxAttemptsPerMilestone", properties.getGoal().getMaxAttemptsPerMilestone());
         payload.put("orchestratorCheckInInterval", properties.getGoal().getOrchestratorCheckInInterval());
         payload.put("reviewOnlyAtEnd", properties.getGoal().isReviewOnlyAtEnd());
+        payload.put("userInteractionTimeoutSeconds", properties.getGoal().getUserInteractionTimeoutSeconds());
         payload.put("gitAvailable", gitCheckpointService.isGitAvailable());
         payload.put("github", gitHubService.getStatus());
         payload.put("skillsCount", skillService.listSkills().size());
@@ -101,6 +102,7 @@ public class SystemController {
         payload.put("maxAttemptsPerMilestone", properties.getGoal().getMaxAttemptsPerMilestone());
         payload.put("orchestratorCheckInInterval", properties.getGoal().getOrchestratorCheckInInterval());
         payload.put("reviewOnlyAtEnd", properties.getGoal().isReviewOnlyAtEnd());
+        payload.put("userInteractionTimeoutSeconds", properties.getGoal().getUserInteractionTimeoutSeconds());
         return payload;
     }
 
@@ -116,7 +118,8 @@ public class SystemController {
                     request.getMaxIterationsPerMilestone(),
                     request.getMaxAttemptsPerMilestone(),
                     request.getOrchestratorCheckInInterval(),
-                    request.getReviewOnlyAtEnd()
+                    request.getReviewOnlyAtEnd(),
+                    request.getUserInteractionTimeoutSeconds()
             );
         }
         return getSettings();
@@ -260,5 +263,6 @@ public class SystemController {
         private Integer maxAttemptsPerMilestone;
         private Integer orchestratorCheckInInterval;
         private Boolean reviewOnlyAtEnd;
+        private Integer userInteractionTimeoutSeconds;
     }
 }

@@ -67,6 +67,9 @@ public class DevBuddyProperties {
         private boolean reviewOnlyAtEnd = false;
         private boolean autoGitCheckpoints = true;
         private boolean autoApproveInGoalMode = true;
+        private int userInteractionTimeoutSeconds = -1;
+        private boolean enablePrePlanClarification = false;
+        private boolean enableDesignerReview = false;
     }
 
     /**

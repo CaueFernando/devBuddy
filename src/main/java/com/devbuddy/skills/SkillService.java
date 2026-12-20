@@ -26,7 +26,7 @@ import java.util.stream.Stream;
 @RequiredArgsConstructor
 public class SkillService {
 
-    private static final int MAX_INJECTED_CHARS = 8000;
+    private static final int MAX_INJECTED_CHARS = 16000;
 
     private final DevBuddyProperties properties;
 
@@ -118,6 +118,14 @@ public class SkillService {
                     match = isJavaProject;
                 } else if (lowerId.contains("web") || lowerId.contains("ui")) {
                     match = isWebUiTask;
+                } else if (lowerId.contains("emul") || lowerId.contains("retro")) {
+                    match = containsAny(lowerPrompt,
+                            "emulador", "emulator", "snes", "ps1", "psx", "playstation",
+                            "nintendo", "retro", "rom", "emulatorjs", "libretro", "snes9x", "pcsx");
+                } else if (lowerId.contains("qr") || lowerId.contains("controller")) {
+                    match = containsAny(lowerPrompt,
+                            "qrcode", "qr code", "qr-code", "joystick", "gamepad", "controle",
+                            "controller", "netflix", "android tv", "smart tv", "websocket", "controle remoto");
                 } else {
                     String[] tokens = lowerId.split("[-_\\s]+");
                     for (String token : tokens) {

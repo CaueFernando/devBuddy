@@ -51,7 +51,7 @@
             </button>
 
             <button id="contextMeterBtn" type="button" class="context-meter" title="Configurar janela de contexto e auto-compactação">
-                <span id="tokenCountText">0 / 32.768</span>
+                <span id="tokenCountText">0 / 131.072</span>
                 <div class="progress-track">
                     <div id="tokenProgressBar" class="progress-fill" style="width: 0%"></div>
                 </div>
@@ -108,10 +108,10 @@
                         <div id="orchestratorInferenceCount" class="inference-card-value">0</div>
                         <div id="orchestratorInferenceMeta" class="inference-card-meta">0 tok</div>
                     </div>
-                    <div class="inference-card role-reviewer" title="Chamadas ao QA / Revisor Técnico (marcos e resgate)">
+                    <div class="inference-card role-reviewer" title="Chamadas ao Designer/UX (avaliação estética por screenshots no fim da meta)">
                         <div class="inference-card-label">
                             <span class="inference-dot"></span>
-                            <span>QA</span>
+                            <span>Design</span>
                         </div>
                         <div id="reviewerInferenceCount" class="inference-card-value">0</div>
                         <div id="reviewerInferenceMeta" class="inference-card-meta">0 tok</div>
@@ -125,7 +125,7 @@
                         <div id="coderInferenceMeta" class="inference-card-meta">0 tok</div>
                     </div>
                 </div>
-                <div class="inference-ratio-bar" title="Proporção de inferências entre Orquestrador, QA e Dev">
+                <div class="inference-ratio-bar" title="Proporção de inferências entre Orquestrador, Design e Dev">
                     <div id="orchestratorRatioBar" class="ratio-seg role-orchestrator" style="width: 0%"></div>
                     <div id="reviewerRatioBar" class="ratio-seg role-reviewer" style="width: 0%"></div>
                     <div id="coderRatioBar" class="ratio-seg role-coder" style="width: 0%"></div>
@@ -158,7 +158,7 @@
                 <div id="timeline" class="timeline">
                     <div class="welcome-card">
                         <h2>Bem-vindo ao DevBuddy</h2>
-                        <p>Orquestrador agêntico local em Java 25 + Spring Boot conectado ao <strong>Ollama</strong> com <code>devbuddy-orchestrator</code> e <code>devbuddy-coder</code>.</p>
+                        <p>Orquestrador agêntico local em Java 25 + Spring Boot conectado ao <strong>Ollama</strong> com <code>qwen3.5:35b</code>, <code>qwen3-coder:30b</code> e <code>gemma4:26b</code>.</p>
                         <ul>
                             <li>Confira se o <strong>Ollama</strong> está ativo (porta <code>11434</code>).</li>
                             <li>Crie um projeto novo com Git e GitHub automático, ou abra uma pasta existente.</li>
@@ -206,8 +206,8 @@
                                 </select>
                             </label>
 
-                            <label class="composer-select-pill" title="Modelo do QA / Revisor Técnico (revisão de marcos e resgate, temperatura baixa)">
-                                <span class="pill-prefix">QA</span>
+                            <label class="composer-select-pill" title="Modelo do Designer/UX (avaliação estética multimodal com screenshots no final; padrão gemma4:26b)">
+                                <span class="pill-prefix">Design</span>
                                 <select id="reviewerModelSelect">
                                     <option value="">(mesmo do Orq)</option>
                                     <option value="__worker__">(mesmo do Dev)</option>
@@ -501,6 +501,24 @@
                     <option value="true">Só no início e no fim (mais rápido)</option>
                     <option value="false">Ao final de cada marco</option>
                 </select>
+            </div>
+
+            <div class="modal-section-divider"></div>
+
+            <div class="form-field">
+                <label>Timeout Human-in-the-Loop (segundos)</label>
+                <div class="preset-chips" id="interactionTimeoutPresets">
+                    <button type="button" class="preset-chip" data-hitl="-1">Off (-1)</button>
+                    <button type="button" class="preset-chip" data-hitl="30">30s</button>
+                    <button type="button" class="preset-chip" data-hitl="60">60s</button>
+                    <button type="button" class="preset-chip" data-hitl="120">120s</button>
+                    <button type="button" class="preset-chip" data-hitl="0">∞ Manual (0)</button>
+                </div>
+            </div>
+
+            <div class="form-field">
+                <label for="userInteractionTimeoutInput">Aguardar usuário antes da opção recomendada (-1 = off, 0 = manual)</label>
+                <input id="userInteractionTimeoutInput" type="number" min="-1" max="600" step="5">
             </div>
 
             <p class="field-hint" style="margin: 0;">

@@ -51,6 +51,7 @@ public class DevBuddySettingsService {
         private Integer maxAttemptsPerMilestone;
         private Integer orchestratorCheckInInterval;
         private Boolean reviewOnlyAtEnd;
+        private Integer userInteractionTimeoutSeconds;
     }
 
     @PostConstruct
@@ -88,6 +89,10 @@ public class DevBuddySettingsService {
         }
         if (data.getReviewOnlyAtEnd() != null) {
             properties.getGoal().setReviewOnlyAtEnd(data.getReviewOnlyAtEnd());
+        }
+        if (data.getUserInteractionTimeoutSeconds() != null
+                && isValidInteractionTimeout(data.getUserInteractionTimeoutSeconds())) {
+            properties.getGoal().setUserInteractionTimeoutSeconds(data.getUserInteractionTimeoutSeconds());
         }
     }
 
@@ -141,6 +146,16 @@ public class DevBuddySettingsService {
             Integer orchestratorCheckInInterval,
             Boolean reviewOnlyAtEnd
     ) {
+        updateExecutionSettings(maxIterationsPerMilestone, maxAttemptsPerMilestone, orchestratorCheckInInterval, reviewOnlyAtEnd, null);
+    }
+
+    public synchronized void updateExecutionSettings(
+            Integer maxIterationsPerMilestone,
+            Integer maxAttemptsPerMilestone,
+            Integer orchestratorCheckInInterval,
+            Boolean reviewOnlyAtEnd,
+            Integer userInteractionTimeoutSeconds
+    ) {
         SettingsData data = load();
         if (maxIterationsPerMilestone != null) {
             if (maxIterationsPerMilestone != 0
@@ -175,7 +190,20 @@ public class DevBuddySettingsService {
             data.setReviewOnlyAtEnd(reviewOnlyAtEnd);
             properties.getGoal().setReviewOnlyAtEnd(reviewOnlyAtEnd);
         }
+        if (userInteractionTimeoutSeconds != null) {
+            if (!isValidInteractionTimeout(userInteractionTimeoutSeconds)) {
+                throw new IllegalArgumentException(
+                        "O timeout Human-in-the-Loop deve ser -1 (desativado), 0 (manual) ou entre 5 e 600 segundos."
+                );
+            }
+            data.setUserInteractionTimeoutSeconds(userInteractionTimeoutSeconds);
+            properties.getGoal().setUserInteractionTimeoutSeconds(userInteractionTimeoutSeconds);
+        }
         save(data);
+    }
+
+    private boolean isValidInteractionTimeout(int value) {
+        return value == -1 || value == 0 || (value >= 5 && value <= 600);
     }
 
     public synchronized SettingsData load() {

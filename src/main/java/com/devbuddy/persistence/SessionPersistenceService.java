@@ -6,6 +6,7 @@ import com.devbuddy.config.DevBuddyProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -100,7 +101,10 @@ public class SessionPersistenceService {
             for (Path file : files) {
                 try {
                     String json = Files.readString(file, StandardCharsets.UTF_8);
-                    PersistedSessionData data = objectMapper.readValue(json, PersistedSessionData.class);
+                    PersistedSessionData data = objectMapper
+                            .readerFor(PersistedSessionData.class)
+                            .without(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+                            .readValue(json);
                     if (data != null && data.getId() != null && !data.getId().isBlank()) {
                         loaded.add(data);
                     }

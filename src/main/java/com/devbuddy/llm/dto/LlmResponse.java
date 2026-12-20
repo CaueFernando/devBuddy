@@ -24,6 +24,7 @@ public class LlmResponse {
     private List<ToolCall> toolCalls = new ArrayList<>();
 
     private boolean fallbackToolCalls;
+    private boolean imagesStripped;
     private String finishReason;
     private TokenUsage usage;
 }

@@ -117,8 +117,18 @@ public class AgentOrchestrator implements SubagentRunner {
             boolean hitCircuitBreaker,
             boolean hitIterationLimit,
             String finalAnswer,
-            boolean verifiedCommandPassed
+            boolean verifiedCommandPassed,
+            boolean imagesStripped
     ) {
+        public WorkerOutcome(
+                boolean completedCleanly,
+                boolean hitCircuitBreaker,
+                boolean hitIterationLimit,
+                String finalAnswer,
+                boolean verifiedCommandPassed
+        ) {
+            this(completedCleanly, hitCircuitBreaker, hitIterationLimit, finalAnswer, verifiedCommandPassed, false);
+        }
     }
 
     private volatile Semaphore gpuSemaphore;
@@ -398,8 +408,11 @@ public class AgentOrchestrator implements SubagentRunner {
         int verificationNudges = 0;
         boolean lastCommandFailed = false;
         boolean verifiedCommandPassed = false;
+        boolean anyImagesStripped = false;
         Set<String> modifiedFilesSinceVerify = new LinkedHashSet<>();
         Map<String, Integer> failedCallCounts = new HashMap<>();
+        String lastSuccessfulToolSignature = "";
+        int consecutiveIdenticalSuccessfulTurns = 0;
         String lastAnswer = "";
         String lastEmittedAssistantText = "";
 
@@ -506,7 +519,7 @@ public class AgentOrchestrator implements SubagentRunner {
                             "role", agentRole,
                             "model", safeModel
                     ));
-                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed);
+                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed, anyImagesStripped);
                 }
                 if (consecutiveErrors >= maxConsecutiveErrors) {
                     circuitBreakerTriggered = true;
@@ -536,6 +549,9 @@ public class AgentOrchestrator implements SubagentRunner {
             }
             cancel.throwIfCancelled();
 
+            if (response.isImagesStripped()) {
+                anyImagesStripped = true;
+            }
             long inferenceDurationMs = Math.max(0L, (System.nanoTime() - inferenceStartNanos) / 1_000_000L);
             int[] usedTokens = updateTokenMetrics(session, workingHistory, response, isMainSession);
             recordAndEmitInference(
@@ -596,7 +612,7 @@ public class AgentOrchestrator implements SubagentRunner {
                             "role", agentRole,
                             "model", safeModel
                     ));
-                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed);
+                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed, anyImagesStripped);
                 }
                 lastAnswer = response.getContent() == null ? "" : response.getContent();
                 if (isStalledHandoff(lastAnswer, lastEmittedAssistantText)
@@ -666,7 +682,7 @@ public class AgentOrchestrator implements SubagentRunner {
                         "role", agentRole,
                         "model", safeModel
                 ));
-                return new WorkerOutcome(true, false, false, lastAnswer, verifiedCommandPassed);
+                return new WorkerOutcome(true, false, false, lastAnswer, verifiedCommandPassed, anyImagesStripped);
             }
 
             stallNudges = 0;
@@ -909,8 +925,76 @@ public class AgentOrchestrator implements SubagentRunner {
                                 "role", agentRole,
                                 "model", safeModel
                         ));
-                        return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed);
+                        return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed, anyImagesStripped);
                     }
+                }
+            }
+
+            if (anyFailureInTurn) {
+                lastSuccessfulToolSignature = "";
+                consecutiveIdenticalSuccessfulTurns = 0;
+            } else if (anySuccessInTurn) {
+                if (isTrivialNoOpExitTurn(toolCalls)
+                        && response.getContent() != null
+                        && !response.getContent().isBlank()
+                        && modifiedFilesSinceVerify.isEmpty()
+                        && !lastCommandFailed) {
+                    if (isMainSession) {
+                        session.replaceHistory(workingHistory);
+                    }
+                    return new WorkerOutcome(true, false, false, response.getContent().trim(), verifiedCommandPassed, anyImagesStripped);
+                }
+
+                String turnSig = buildTurnToolSignature(toolCalls);
+                if (!turnSig.isEmpty() && turnSig.equals(lastSuccessfulToolSignature)) {
+                    consecutiveIdenticalSuccessfulTurns++;
+                } else {
+                    lastSuccessfulToolSignature = turnSig;
+                    consecutiveIdenticalSuccessfulTurns = 1;
+                }
+
+                if (consecutiveIdenticalSuccessfulTurns == 2) {
+                    emitOperationStatus(
+                            session.getId(),
+                            agentName,
+                            OperationCategory.RECOVERY,
+                            "Loop de ferramenta repetida detectado; solicitando conclusão...",
+                            iteration,
+                            displayMaxIterations,
+                            model
+                    );
+                    workingHistory.add(ChatMessage.user(
+                            "[SISTEMA] Você repetiu exatamente a mesma chamada de ferramenta com sucesso. "
+                                    + "Se a tarefa já está concluída e verificada, NÃO chame nenhuma ferramenta (nem `exit 0`) — "
+                                    + "responda apenas em texto com o resumo final. Caso contrário, execute uma ação diferente."
+                    ));
+                } else if (consecutiveIdenticalSuccessfulTurns >= 3) {
+                    if (verifiedCommandPassed
+                            && modifiedFilesSinceVerify.isEmpty()
+                            && !lastCommandFailed
+                            && response.getContent() != null
+                            && !response.getContent().isBlank()) {
+                        if (isMainSession) {
+                            session.replaceHistory(workingHistory);
+                        }
+                        return new WorkerOutcome(true, false, false, response.getContent().trim(), verifiedCommandPassed, anyImagesStripped);
+                    }
+                    String stopMessage = "Execução interrompida pelo circuit breaker após repetir a mesma chamada de ferramenta "
+                            + consecutiveIdenticalSuccessfulTurns + " vezes consecutivas sem avanço.";
+                    workingHistory.add(ChatMessage.assistant(stopMessage));
+                    if (isMainSession) {
+                        session.replaceHistory(workingHistory);
+                    }
+                    eventBusService.emit(session.getId(), agentName, "circuit_breaker", Map.of(
+                            "consecutiveErrors", consecutiveIdenticalSuccessfulTurns,
+                            "message", stopMessage
+                    ));
+                    eventBusService.emit(session.getId(), agentName, "assistant_done", Map.of(
+                            "content", stopMessage,
+                            "role", agentRole,
+                            "model", safeModel
+                    ));
+                    return new WorkerOutcome(false, true, false, stopMessage, verifiedCommandPassed, anyImagesStripped);
                 }
             }
 
@@ -930,7 +1014,7 @@ public class AgentOrchestrator implements SubagentRunner {
                 "role", agentRole,
                 "model", safeModel
         ));
-        return new WorkerOutcome(false, false, true, lastAnswer.isBlank() ? limitMessage : lastAnswer, verifiedCommandPassed);
+        return new WorkerOutcome(false, false, true, lastAnswer.isBlank() ? limitMessage : lastAnswer, verifiedCommandPassed, anyImagesStripped);
     }
 
     private String runOrchestratorCheckIn(
@@ -1009,20 +1093,23 @@ public class AgentOrchestrator implements SubagentRunner {
         }
         String lower = agentName.trim().toLowerCase();
         if (lower.equals("reviewer-final")
+                || lower.startsWith("reviewer-final-")
                 || lower.equals("architect")
                 || lower.startsWith("architect-")
                 || lower.equals("planner")
                 || lower.startsWith("planner-")
                 || lower.equals("orchestrator")
                 || lower.startsWith("orchestrator-checkin-")
-                || lower.equals("orchestrator-checkin")) {
+                || lower.equals("orchestrator-checkin")
+                || lower.startsWith("orchestrator-rescue-")) {
             return "ORCHESTRATOR";
         }
         if (lower.equals("reviewer")
                 || lower.startsWith("reviewer-")
                 || lower.equals("qa")
                 || lower.startsWith("qa-")
-                || lower.startsWith("orchestrator-rescue-")) {
+                || lower.equals("designer")
+                || lower.startsWith("designer-")) {
             return "REVIEWER";
         }
         if (lower.startsWith("orchestrator-")) {
@@ -1355,6 +1442,14 @@ public class AgentOrchestrator implements SubagentRunner {
         return null;
     }
 
+    String resolveDesignerModel(AgentSession session) {
+        return resolveReviewerModel(session);
+    }
+
+    String resolveDesignerBaseUrl(AgentSession session) {
+        return resolveReviewerBaseUrl(session);
+    }
+
     boolean hasDistinctQaActor(AgentSession session) {
         String configured = resolveRawReviewerSetting(session);
         if (configured.isEmpty() || "__planner__".equalsIgnoreCase(configured)) {
@@ -1566,6 +1661,53 @@ public class AgentOrchestrator implements SubagentRunner {
                 || lower.contains("aguardando os resultados")
                 || lower.contains("aguardo a saida")
                 || lower.contains("aguardo a saída");
+    }
+
+    private String buildTurnToolSignature(List<ToolCall> toolCalls) {
+        if (toolCalls == null || toolCalls.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (ToolCall tc : toolCalls) {
+            if (tc == null) {
+                continue;
+            }
+            if (!sb.isEmpty()) {
+                sb.append(';');
+            }
+            String name = tc.getFunction() != null && tc.getFunction().getName() != null
+                    ? tc.getFunction().getName().trim()
+                    : "";
+            String args = tc.getFunction() != null && tc.getFunction().getArguments() != null
+                    ? normalizeForCompare(tc.getFunction().getArguments())
+                    : "{}";
+            sb.append(name).append('|').append(args);
+        }
+        return sb.toString();
+    }
+
+    private boolean isTrivialNoOpExitTurn(List<ToolCall> toolCalls) {
+        if (toolCalls == null || toolCalls.size() != 1) {
+            return false;
+        }
+        ToolCall tc = toolCalls.getFirst();
+        if (tc == null || tc.getFunction() == null) {
+            return false;
+        }
+        if (!"run_command".equals(tc.getFunction().getName() == null ? "" : tc.getFunction().getName().trim())) {
+            return false;
+        }
+        String rawArgs = tc.getFunction().getArguments();
+        if (rawArgs == null || rawArgs.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(rawArgs);
+            String cmd = node.path("command").asString("").trim().toLowerCase();
+            return "exit".equals(cmd) || "exit 0".equals(cmd) || "return 0".equals(cmd) || "true".equals(cmd);
+        } catch (JacksonException ignored) {
+            return false;
+        }
     }
 
     private String normalizeForCompare(String text) {

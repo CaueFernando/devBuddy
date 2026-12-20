@@ -8,6 +8,7 @@ import com.devbuddy.agent.EventBusService;
 import com.devbuddy.agent.GoalState;
 import com.devbuddy.agent.PlanStep;
 import com.devbuddy.agent.SessionManager;
+import com.devbuddy.agent.UserInteractionService;
 import com.devbuddy.config.DevBuddyProperties;
 import com.devbuddy.skills.SkillService;
 import com.devbuddy.workspace.GitCheckpointService;
@@ -45,6 +46,7 @@ public class SessionController {
     private final DevBuddyProperties properties;
     private final GitCheckpointService gitCheckpointService;
     private final SkillService skillService;
+    private final UserInteractionService userInteractionService;
 
     public SessionController(
             SessionManager sessionManager,
@@ -53,7 +55,18 @@ public class SessionController {
             DevBuddyProperties properties,
             GitCheckpointService gitCheckpointService
     ) {
-        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, null);
+        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, null, null);
+    }
+
+    public SessionController(
+            SessionManager sessionManager,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            DevBuddyProperties properties,
+            GitCheckpointService gitCheckpointService,
+            SkillService skillService
+    ) {
+        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, skillService, null);
     }
 
     @Autowired
@@ -63,7 +76,8 @@ public class SessionController {
             ApprovalService approvalService,
             DevBuddyProperties properties,
             GitCheckpointService gitCheckpointService,
-            SkillService skillService
+            SkillService skillService,
+            UserInteractionService userInteractionService
     ) {
         this.sessionManager = sessionManager;
         this.eventBusService = eventBusService;
@@ -71,6 +85,9 @@ public class SessionController {
         this.properties = properties;
         this.gitCheckpointService = gitCheckpointService;
         this.skillService = skillService;
+        this.userInteractionService = userInteractionService != null
+                ? userInteractionService
+                : new UserInteractionService(eventBusService);
     }
 
     @GetMapping
@@ -216,6 +233,36 @@ public class SessionController {
         return Map.of("resolved", true, "approvalId", approvalId);
     }
 
+    @PostMapping("/{id}/interactions/{interactionId}")
+    public Map<String, Object> resolveInteraction(
+            @PathVariable String id,
+            @PathVariable String interactionId,
+            @RequestBody(required = false) InteractionResolveRequest request
+    ) {
+        boolean resolved = userInteractionService.resolve(
+                id,
+                interactionId,
+                request == null ? null : request.getSelectedOptionId(),
+                request == null ? null : request.getCustomText()
+        );
+        if (!resolved) {
+            throw new IllegalArgumentException("Interação não encontrada ou já resolvida: " + interactionId);
+        }
+        return Map.of("resolved", true, "interactionId", interactionId);
+    }
+
+    @PostMapping("/{id}/interactions/{interactionId}/pause")
+    public Map<String, Object> pauseInteractionTimer(
+            @PathVariable String id,
+            @PathVariable String interactionId
+    ) {
+        boolean paused = userInteractionService.pauseTimer(id, interactionId);
+        if (!paused) {
+            throw new IllegalArgumentException("Interação não encontrada ou já resolvida: " + interactionId);
+        }
+        return Map.of("paused", true, "interactionId", interactionId);
+    }
+
     @PostMapping("/{id}/goal/resume")
     public Map<String, Object> resumeGoal(@PathVariable String id) {
         sessionManager.resumeGoal(id);
@@ -322,6 +369,12 @@ public class SessionController {
     public static class ApprovalRequest {
         private boolean approved;
         private String reason;
+    }
+
+    @Data
+    public static class InteractionResolveRequest {
+        private String selectedOptionId;
+        private String customText;
     }
 
     @Data

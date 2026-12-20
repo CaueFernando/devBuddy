@@ -98,4 +98,19 @@ class SessionPersistenceServiceTest {
         assertThat(loaded.getFirst().getCoderInferences()).isNull();
         assertThat(loaded.getFirst().getEnabledSkills()).isNull();
     }
+
+    @Test
+    void loadsLegacySessionJsonWithNullVisualReviewCompleted(@TempDir Path tempDir) throws Exception {
+        java.nio.file.Files.writeString(tempDir.resolve("legacy2.json"), """
+                {"id":"legacy2","title":"Antiga 2","workspacePath":"C:/tmp","goalState":{"goalPrompt":"teste","visualReviewCompleted":null},"history":[],"plan":[],"events":[]}
+                """);
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(tempDir.toString());
+        SessionPersistenceService service = new SessionPersistenceService(props, new ObjectMapper());
+
+        List<PersistedSessionData> loaded = service.loadAll();
+        assertThat(loaded).hasSize(1);
+        assertThat(loaded.getFirst().getGoalState()).isNotNull();
+        assertThat(loaded.getFirst().getGoalState().isVisualReviewCompleted()).isFalse();
+    }
 }

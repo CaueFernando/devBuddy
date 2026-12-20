@@ -146,7 +146,9 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
                     && isUnsupportedImageError(ex)) {
                 log.warn("Model rejected image inputs (text-only model); retrying without images.");
                 payload.setMessages(stripImagesFromMessages(payload.getMessages()));
-                return executeStream(payload, effectiveListener, effectiveCancel, knownToolNames);
+                LlmResponse retried = executeStream(payload, effectiveListener, effectiveCancel, knownToolNames);
+                retried.setImagesStripped(true);
+                return retried;
             }
             throw ex;
         }

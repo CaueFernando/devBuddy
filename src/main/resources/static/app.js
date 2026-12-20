@@ -24,13 +24,15 @@ const state = {
     focusStartTime: null,
     focusTimerId: null,
     pendingImages: [],
-    contextWindowTokens: 32768,
+    contextWindowTokens: 131072,
     compactThresholdRatio: 0.75,
     maxOutputTokens: 8192,
     maxIterationsPerMilestone: 0,
     maxAttemptsPerMilestone: 3,
     orchestratorCheckInInterval: 0,
     reviewOnlyAtEnd: true,
+    userInteractionTimeoutSeconds: 30,
+    interactionTimers: new Map(),
     lastPromptTokens: 0,
     inferenceStats: {
         orchestratorInferences: 0,
@@ -86,6 +88,8 @@ const els = {
     orchestratorCheckInSelect: document.getElementById("orchestratorCheckInSelect"),
     maxAttemptsMilestoneInput: document.getElementById("maxAttemptsMilestoneInput"),
     reviewScopeSelect: document.getElementById("reviewScopeSelect"),
+    interactionTimeoutPresets: document.getElementById("interactionTimeoutPresets"),
+    userInteractionTimeoutInput: document.getElementById("userInteractionTimeoutInput"),
     contextSettingsError: document.getElementById("contextSettingsError"),
     newSessionBtn: document.getElementById("newSessionBtn"),
     sidebarNewProjectBtn: document.getElementById("sidebarNewProjectBtn"),
@@ -416,6 +420,15 @@ function bindEvents() {
             });
         });
     }
+    if (els.userInteractionTimeoutInput && els.interactionTimeoutPresets) {
+        els.userInteractionTimeoutInput.addEventListener("input", syncInteractionTimeoutPresetChips);
+        els.interactionTimeoutPresets.querySelectorAll(".preset-chip").forEach((chip) => {
+            chip.addEventListener("click", () => {
+                els.userInteractionTimeoutInput.value = chip.dataset.hitl;
+                syncInteractionTimeoutPresetChips();
+            });
+        });
+    }
     els.contextSettingsModal.addEventListener("click", (e) => {
         if (e.target === els.contextSettingsModal) {
             closeContextSettingsModal();
@@ -484,14 +497,29 @@ async function loadSystemStatus() {
         if (currentSelection) {
             ensureSelectOption(els.modelSelect, currentSelection);
             els.modelSelect.value = currentSelection;
+        } else if (status.workerModel) {
+            const match = (status.models || []).some((m) => m.id === status.workerModel);
+            if (match) {
+                els.modelSelect.value = status.workerModel;
+            }
         }
         if (currentPlannerSelection) {
             ensureSelectOption(els.plannerModelSelect, currentPlannerSelection);
             els.plannerModelSelect.value = currentPlannerSelection;
+        } else if (status.plannerModel) {
+            const match = (status.models || []).some((m) => m.id === status.plannerModel);
+            if (match) {
+                els.plannerModelSelect.value = status.plannerModel;
+            }
         }
         if (els.reviewerModelSelect && currentReviewerSelection) {
             ensureSelectOption(els.reviewerModelSelect, currentReviewerSelection);
             els.reviewerModelSelect.value = currentReviewerSelection;
+        } else if (els.reviewerModelSelect && status.reviewerModel) {
+            const match = (status.models || []).some((m) => m.id === status.reviewerModel);
+            if (match) {
+                els.reviewerModelSelect.value = status.reviewerModel;
+            }
         }
         await loadSkillsCatalog();
 
@@ -518,6 +546,9 @@ async function loadSystemStatus() {
         }
         if (status.reviewOnlyAtEnd !== undefined) {
             state.reviewOnlyAtEnd = !!status.reviewOnlyAtEnd;
+        }
+        if (status.userInteractionTimeoutSeconds !== undefined) {
+            state.userInteractionTimeoutSeconds = status.userInteractionTimeoutSeconds;
         }
         updateTokenMeter(state.lastPromptTokens, state.contextWindowTokens);
         if (status.github) {
@@ -691,7 +722,7 @@ function applySessionSummary(s) {
     syncTogglePills();
 
     updateStatusUI(s.status || "IDLE");
-    updateTokenMeter(s.lastPromptTokens || 0, s.contextWindowTokens || 32768);
+    updateTokenMeter(s.lastPromptTokens || 0, s.contextWindowTokens || 131072);
     state.inferenceStats = {
         orchestratorInferences: Math.max(0, s.orchestratorInferences || 0),
         reviewerInferences: Math.max(0, s.reviewerInferences || 0),
@@ -740,7 +771,7 @@ function updateStatusUI(status) {
 
 function updateTokenMeter(promptTokens, contextWindow) {
     state.lastPromptTokens = Math.max(0, promptTokens || 0);
-    const maxCtx = Math.max(1, contextWindow || state.contextWindowTokens || 32768);
+    const maxCtx = Math.max(1, contextWindow || state.contextWindowTokens || 131072);
     state.contextWindowTokens = maxCtx;
     const pct = Math.min(100, Math.round((state.lastPromptTokens / maxCtx) * 100));
     els.tokenCountText.textContent = `${state.lastPromptTokens.toLocaleString("pt-BR")} / ${maxCtx.toLocaleString("pt-BR")}`;
@@ -774,6 +805,9 @@ async function openContextSettingsModal() {
         if (cfg.reviewOnlyAtEnd !== undefined) {
             state.reviewOnlyAtEnd = !!cfg.reviewOnlyAtEnd;
         }
+        if (cfg.userInteractionTimeoutSeconds !== undefined) {
+            state.userInteractionTimeoutSeconds = cfg.userInteractionTimeoutSeconds;
+        }
     } catch {
         // Fallback to cached values.
     }
@@ -798,8 +832,12 @@ async function openContextSettingsModal() {
     if (els.reviewScopeSelect) {
         els.reviewScopeSelect.value = state.reviewOnlyAtEnd !== false ? "true" : "false";
     }
+    if (els.userInteractionTimeoutInput) {
+        els.userInteractionTimeoutInput.value = state.userInteractionTimeoutSeconds ?? 30;
+    }
     syncContextPresetChips();
     syncIterationPresetChips();
+    syncInteractionTimeoutPresetChips();
     els.contextSettingsModal.classList.remove("hidden");
 }
 
@@ -822,6 +860,14 @@ function syncIterationPresetChips() {
     });
 }
 
+function syncInteractionTimeoutPresetChips() {
+    if (!els.interactionTimeoutPresets || !els.userInteractionTimeoutInput) return;
+    const val = String(els.userInteractionTimeoutInput.value || "").trim();
+    els.interactionTimeoutPresets.querySelectorAll(".preset-chip").forEach((chip) => {
+        chip.classList.toggle("active", chip.dataset.hitl === val);
+    });
+}
+
 async function saveContextSettings() {
     els.contextSettingsError.classList.add("hidden");
     const contextWindowTokens = parseInt(els.contextWindowInput.value, 10);
@@ -839,6 +885,9 @@ async function saveContextSettings() {
     const reviewOnlyAtEnd = els.reviewScopeSelect
         ? els.reviewScopeSelect.value === "true"
         : undefined;
+    const userInteractionTimeoutSeconds = els.userInteractionTimeoutInput
+        ? parseInt(els.userInteractionTimeoutInput.value, 10)
+        : undefined;
 
     els.saveContextSettingsBtn.disabled = true;
     try {
@@ -851,7 +900,8 @@ async function saveContextSettings() {
                 maxIterationsPerMilestone,
                 maxAttemptsPerMilestone,
                 orchestratorCheckInInterval,
-                reviewOnlyAtEnd
+                reviewOnlyAtEnd,
+                userInteractionTimeoutSeconds
             })
         });
         state.contextWindowTokens = updated.contextWindowTokens;
@@ -861,6 +911,9 @@ async function saveContextSettings() {
         state.maxAttemptsPerMilestone = updated.maxAttemptsPerMilestone;
         state.orchestratorCheckInInterval = updated.orchestratorCheckInInterval;
         state.reviewOnlyAtEnd = !!updated.reviewOnlyAtEnd;
+        if (updated.userInteractionTimeoutSeconds !== undefined) {
+            state.userInteractionTimeoutSeconds = updated.userInteractionTimeoutSeconds;
+        }
         updateTokenMeter(state.lastPromptTokens, state.contextWindowTokens);
         closeContextSettingsModal();
         const iterLabel = updated.maxIterationsPerMilestone <= 0
@@ -1055,6 +1108,9 @@ function connectEventStream(sessionId) {
         "goal_rollback",
         "approval_required",
         "approval_resolved",
+        "interaction_required",
+        "interaction_timer_paused",
+        "interaction_resolved",
         "subagent_started",
         "subagent_finished",
         "inference_metrics",
@@ -1368,6 +1424,19 @@ function handleAgentEvent(ev, isReplay) {
             markApprovalResolved(d);
             break;
 
+        case "interaction_required":
+            appendInteractionCard(d, isReplay);
+            shouldScroll = true;
+            break;
+
+        case "interaction_timer_paused":
+            markInteractionTimerPaused(d);
+            break;
+
+        case "interaction_resolved":
+            markInteractionResolved(d);
+            break;
+
         case "subagent_started":
             state.subagents.set(ev.agentName, { role: d.role, task: d.task, done: false });
             renderSubagents();
@@ -1390,7 +1459,7 @@ function handleAgentEvent(ev, isReplay) {
             break;
 
         case "token_usage":
-            updateTokenMeter(d.promptTokens || 0, d.contextWindowTokens || 32768);
+            updateTokenMeter(d.promptTokens || 0, d.contextWindowTokens || 131072);
             break;
 
         case "context_compacted":
@@ -2001,18 +2070,21 @@ function resolveActorMeta(agentName, data) {
     let role = explicitRole;
     if (!role) {
         if (lower === "reviewer-final"
+                || lower.startsWith("reviewer-final-")
                 || lower === "architect"
                 || lower.startsWith("architect-")
                 || lower === "planner"
                 || lower.startsWith("planner-")
                 || lower === "orchestrator"
-                || lower.startsWith("orchestrator-checkin-")) {
+                || lower.startsWith("orchestrator-checkin-")
+                || lower.startsWith("orchestrator-rescue-")) {
             role = "ORCHESTRATOR";
         } else if (lower === "reviewer"
                 || lower.startsWith("reviewer-")
                 || lower === "qa"
                 || lower.startsWith("qa-")
-                || lower.startsWith("orchestrator-rescue-")) {
+                || lower === "designer"
+                || lower.startsWith("designer-")) {
             role = "REVIEWER";
         } else if (lower.startsWith("orchestrator-")) {
             role = "ORCHESTRATOR";
@@ -2024,7 +2096,7 @@ function resolveActorMeta(agentName, data) {
     const roleLabel = role === "ORCHESTRATOR"
         ? "Orquestrador"
         : role === "REVIEWER"
-            ? "QA / Revisor"
+            ? "Designer/UX"
             : "Coder";
     const roleClass = role === "ORCHESTRATOR"
         ? "role-orchestrator"
@@ -2033,8 +2105,12 @@ function resolveActorMeta(agentName, data) {
             : "role-coder";
 
     let agentLabel = "";
-    if (lower === "architect" || lower.startsWith("architect-")) {
+    if (lower === "architect-visual") {
+        agentLabel = "Arquiteto · Visual";
+    } else if (lower === "architect" || lower.startsWith("architect-")) {
         agentLabel = "Arquiteto";
+    } else if (lower === "designer-ux" || lower === "designer" || lower.startsWith("designer-")) {
+        agentLabel = "Designer/UX";
     } else if (lower.startsWith("qa-rescue-m")) {
         agentLabel = `Resgate · m${rawName.slice("qa-rescue-m".length)}`;
     } else if (lower.startsWith("orchestrator-rescue-m")) {
@@ -2042,7 +2118,7 @@ function resolveActorMeta(agentName, data) {
     } else if (lower.startsWith("orchestrator-checkin-")) {
         const target = rawName.slice("orchestrator-checkin-".length).replace(/^worker-/i, "");
         agentLabel = `Check-in · ${target}`;
-    } else if (lower === "reviewer-final") {
+    } else if (lower === "reviewer-final" || lower.startsWith("reviewer-final-")) {
         agentLabel = "Avaliação · Final";
     } else if (lower.startsWith("reviewer-")) {
         const revPart = rawName.slice("reviewer-".length);
@@ -2466,6 +2542,201 @@ function markApprovalResolved(d) {
         actions.innerHTML = d.approved
             ? `<span class="tool-badge ok">Aprovado pelo usuário</span>`
             : `<span class="tool-badge error">Rejeitado${d.reason ? ": " + escapeHtml(d.reason) : ""}</span>`;
+    }
+}
+
+function appendInteractionCard(d, isReplay) {
+    const id = d.interactionId;
+    if (!id) return;
+    const existing = els.timeline.querySelector(`.interaction-card[data-interaction-id="${id}"]`);
+    if (existing) return;
+
+    const card = document.createElement("div");
+    card.className = "interaction-card";
+    card.dataset.interactionId = id;
+
+    const stageLabel = d.stage === "visual_review"
+        ? "🎨 Avaliação Visual"
+        : d.stage === "escalation"
+            ? "⚠️ Intervenção Necessária"
+            : "💬 Esclarecimento";
+
+    const thumbsHtml = Array.isArray(d.images) && d.images.length > 0
+        ? `<div class="interaction-thumbs">${d.images.map((src, i) =>
+            `<img src="${escapeHtml(src)}" alt="Screenshot ${i + 1}" class="interaction-thumb" data-thumb-idx="${i}">`
+        ).join("")}</div>`
+        : "";
+
+    const options = Array.isArray(d.options) ? d.options : [];
+    const optionsHtml = options.map((opt) => {
+        const isRec = !!opt.recommended || opt.id === d.defaultOptionId;
+        const impactHtml = opt.impact ? `<span class="interaction-opt-impact">${escapeHtml(opt.impact)}</span>` : "";
+        const recBadge = isRec ? `<span class="interaction-rec-badge">Recomendada</span>` : "";
+        return `<button type="button" class="interaction-option-btn${isRec ? " recommended" : ""}" data-option-id="${escapeHtml(opt.id)}">
+            <span class="interaction-opt-top"><span>${escapeHtml(opt.label)}</span>${recBadge}</span>
+            ${impactHtml}
+        </button>`;
+    }).join("");
+
+    const hasTimer = Number(d.timeoutSeconds) > 0 && Number(d.expiresAtEpochMs) > 0 && !isReplay;
+    const timerHtml = hasTimer
+        ? `<div class="interaction-timer-row">
+            <span class="interaction-timer-label">⏱ Auto-selecionando recomendada em <strong class="interaction-countdown-num">--s</strong></span>
+            <button type="button" class="btn btn-ghost btn-sm interaction-pause-btn">⏸ Pausar timer</button>
+            <div class="interaction-countdown-track"><div class="interaction-countdown-fill" style="width: 100%"></div></div>
+        </div>`
+        : "";
+
+    card.innerHTML = `
+        <div class="interaction-header">
+            <span class="interaction-stage-badge">${stageLabel}</span>
+            <span class="interaction-title">${escapeHtml(d.title || "Decisão necessária")}</span>
+        </div>
+        ${d.context ? `<div class="interaction-context">${escapeHtml(d.context)}</div>` : ""}
+        ${thumbsHtml}
+        ${d.question ? `<div class="interaction-question">${escapeHtml(d.question)}</div>` : ""}
+        ${d.recommendationReason ? `<div class="interaction-reason-hint">💡 ${escapeHtml(d.recommendationReason)}</div>` : ""}
+        <div class="interaction-actions">
+            ${timerHtml}
+            <div class="interaction-options">${optionsHtml}</div>
+            <div class="interaction-custom-row">
+                <input type="text" class="interaction-custom-input" placeholder="Ou escreva uma resposta/instrução personalizada...">
+                <button type="button" class="btn btn-primary btn-sm interaction-custom-send">Enviar</button>
+            </div>
+        </div>`;
+
+    card.querySelectorAll(".interaction-thumb").forEach((img) => {
+        img.addEventListener("click", () => openLightbox(img.src));
+    });
+
+    let timerPaused = false;
+    const pauseTimerOnce = async () => {
+        if (timerPaused || !hasTimer) return;
+        timerPaused = true;
+        clearInteractionTimer(id);
+        updateTimerPausedUi(card);
+        try {
+            await api(`/api/sessions/${state.activeSessionId}/interactions/${id}/pause`, {
+                method: "POST"
+            });
+        } catch {
+            // Non-critical if already resolved.
+        }
+    };
+
+    const submit = async (selectedOptionId, customText) => {
+        clearInteractionTimer(id);
+        card.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
+        try {
+            await api(`/api/sessions/${state.activeSessionId}/interactions/${id}`, {
+                method: "POST",
+                body: JSON.stringify({ selectedOptionId, customText })
+            });
+        } catch (err) {
+            card.querySelectorAll("button, input").forEach((el) => { el.disabled = false; });
+            appendNotice("error", "Falha ao enviar resposta: " + err.message);
+        }
+    };
+
+    card.querySelectorAll(".interaction-option-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            const customVal = card.querySelector(".interaction-custom-input")?.value || "";
+            submit(btn.dataset.optionId, customVal);
+        });
+    });
+
+    const customInput = card.querySelector(".interaction-custom-input");
+    const customSend = card.querySelector(".interaction-custom-send");
+    if (customInput) {
+        customInput.addEventListener("focus", pauseTimerOnce);
+        customInput.addEventListener("input", pauseTimerOnce);
+        customInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (customInput.value.trim()) {
+                    submit("", customInput.value.trim());
+                }
+            }
+        });
+    }
+    if (customSend) {
+        customSend.addEventListener("click", () => {
+            const text = customInput ? customInput.value.trim() : "";
+            if (text) {
+                submit("", text);
+            } else {
+                submit(d.defaultOptionId || "", "");
+            }
+        });
+    }
+
+    const pauseBtn = card.querySelector(".interaction-pause-btn");
+    if (pauseBtn) {
+        pauseBtn.addEventListener("click", pauseTimerOnce);
+    }
+
+    els.timeline.appendChild(card);
+
+    if (hasTimer) {
+        const totalMs = Math.max(1000, Number(d.timeoutSeconds) * 1000);
+        const expiresAt = Number(d.expiresAtEpochMs);
+        const numEl = card.querySelector(".interaction-countdown-num");
+        const fillEl = card.querySelector(".interaction-countdown-fill");
+        const tick = () => {
+            const remMs = Math.max(0, expiresAt - Date.now());
+            const remSec = Math.ceil(remMs / 1000);
+            if (numEl) numEl.textContent = `${remSec}s`;
+            if (fillEl) fillEl.style.width = `${Math.round((remMs / totalMs) * 100)}%`;
+            if (remMs <= 0) {
+                clearInteractionTimer(id);
+            }
+        };
+        tick();
+        const intervalId = setInterval(tick, 250);
+        state.interactionTimers.set(id, intervalId);
+    }
+}
+
+function clearInteractionTimer(interactionId) {
+    const intervalId = state.interactionTimers.get(interactionId);
+    if (intervalId) {
+        clearInterval(intervalId);
+        state.interactionTimers.delete(interactionId);
+    }
+}
+
+function updateTimerPausedUi(card) {
+    const row = card.querySelector(".interaction-timer-row");
+    if (row) {
+        row.innerHTML = `<span class="interaction-timer-label">⏸ Timer pausado — aguardando sua resposta</span>`;
+    }
+}
+
+function markInteractionTimerPaused(d) {
+    if (!d?.interactionId) return;
+    clearInteractionTimer(d.interactionId);
+    const card = els.timeline.querySelector(`.interaction-card[data-interaction-id="${d.interactionId}"]`);
+    if (card) {
+        updateTimerPausedUi(card);
+    }
+}
+
+function markInteractionResolved(d) {
+    if (!d?.interactionId) return;
+    clearInteractionTimer(d.interactionId);
+    const card = els.timeline.querySelector(`.interaction-card[data-interaction-id="${d.interactionId}"]`);
+    if (!card) return;
+    const actions = card.querySelector(".interaction-actions");
+    if (actions) {
+        const label = d.selectedLabel || d.selectedOptionId || "Concluído";
+        const badgeClass = d.cancelled ? "error" : "ok";
+        const prefix = d.cancelled
+            ? "Cancelado"
+            : d.timedOut
+                ? "⏱ Timeout — aplicada recomendada: "
+                : "Decisão do usuário: ";
+        const customSuffix = d.customText ? ` — "${escapeHtml(d.customText)}"` : "";
+        actions.innerHTML = `<span class="tool-badge ${badgeClass}">${prefix}${escapeHtml(label)}${customSuffix}</span>`;
     }
 }
 

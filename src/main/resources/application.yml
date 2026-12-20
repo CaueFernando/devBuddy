@@ -14,9 +14,9 @@ devbuddy:
     planner-base-url: ""
     api-key: ollama
     default-model: ""
-    planner-model: ""
-    reviewer-model: ""
-    worker-model: ""
+    planner-model: "qwen3.5:35b"
+    reviewer-model: "gemma4:26b"
+    worker-model: "qwen3-coder:30b"
     temperature: 0.85
     reviewer-temperature: 0.2
     top-p: 0.95
@@ -33,12 +33,15 @@ devbuddy:
   goal:
     max-iterations-per-milestone: 0
     max-attempts-per-milestone: 3
-    max-review-rounds: 1
+    max-review-rounds: 2
     max-final-replan-cycles: 2
     orchestrator-checkin-interval: 0
     review-only-at-end: true
     auto-git-checkpoints: true
     auto-approve-in-goal-mode: true
+    user-interaction-timeout-seconds: 30
+    enable-pre-plan-clarification: true
+    enable-designer-review: true
   storage:
     sessions-dir: data/sessions
     skills-dir: skills

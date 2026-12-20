@@ -790,6 +790,88 @@ class AgentOrchestratorTest {
         assertThat(session.getHistory().getLast().getContent()).isEqualTo("Correção concluída com foco direto.");
     }
 
+    @Test
+    void completesCleanlyWhenModelCallsNoOpExitZeroWithFinalSummary(@TempDir Path workspace) throws Exception {
+        LlmResponse summaryWithExit0 = LlmResponse.builder()
+                .content("Trabalho concluído com sucesso! Tudo verificado.")
+                .toolCalls(List.of(ToolCall.builder()
+                        .id("exit_call")
+                        .type("function")
+                        .function(ToolCall.FunctionCall.builder()
+                                .name("run_command")
+                                .arguments("{\"command\":\"exit 0\"}")
+                                .build())
+                        .build()))
+                .usage(TokenUsage.builder().promptTokens(100).completionTokens(30).totalTokens(130).build())
+                .build();
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                summaryWithExit0,
+                textResponse("SHOULD_NOT_BE_CALLED")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s-exit0", "ExitZero", workspace.toString());
+        session.setModel("qwen3-coder:30b");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator.runIsolatedWorker(
+                session,
+                "polish-final",
+                "sys",
+                "task",
+                false,
+                10,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.completedCleanly()).isTrue();
+        assertThat(outcome.hitCircuitBreaker()).isFalse();
+        assertThat(outcome.finalAnswer()).contains("Trabalho concluído com sucesso");
+        assertThat(stubLlm.capturedRequests).hasSize(1);
+    }
+
+    @Test
+    void stopsLoopWhenModelRepeatsIdenticalSuccessfulToolCallThreeTimes(@TempDir Path workspace) throws Exception {
+        java.nio.file.Files.writeString(workspace.resolve("a.txt"), "ok");
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                toolResponse("r1", "read_file", "{\"path\":\"a.txt\"}"),
+                toolResponse("r2", "read_file", "{\"path\":\"a.txt\"}"),
+                toolResponse("r3", "read_file", "{\"path\":\"a.txt\"}"),
+                textResponse("SHOULD_NOT_BE_CALLED")
+        ));
+
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("s-rep-ok", "RepeatSuccessLoop", workspace.toString());
+        session.setModel("qwen3-coder:30b");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator.runIsolatedWorker(
+                session,
+                "worker-m1",
+                "sys",
+                "task",
+                false,
+                10,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.completedCleanly()).isFalse();
+        assertThat(outcome.hitCircuitBreaker()).isTrue();
+        assertThat(stubLlm.capturedRequests).hasSize(3);
+        assertThat(stubLlm.capturedRequests.get(2).getMessages())
+                .anySatisfy(m -> {
+                    assertThat(m.getRole()).isEqualTo("user");
+                    assertThat(m.getContent()).contains("repetiu exatamente a mesma chamada de ferramenta");
+                });
+        assertThat(harness.eventBus.getHistory("s-rep-ok"))
+                .extracting(AgentEvent::getType)
+                .contains("circuit_breaker");
+    }
+
     private String waitForApprovalId(EventBusService bus, String sessionId) {
         long deadline = System.currentTimeMillis() + 5000;
         while (System.currentTimeMillis() < deadline) {

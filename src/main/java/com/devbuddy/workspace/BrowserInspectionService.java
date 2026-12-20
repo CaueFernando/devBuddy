@@ -92,6 +92,7 @@ public class BrowserInspectionService {
               const links = document.querySelectorAll('a[href]').length;
               const inputs = document.querySelectorAll('input, textarea, select').length;
               const forms = document.querySelectorAll('form').length;
+              const canvases = document.querySelectorAll('canvas').length;
               const visibleInteractive = Array.from(document.querySelectorAll('button, a[href], input, textarea, select, [role="button"]'))
                 .filter(el => {
                   const r = el.getBoundingClientRect();
@@ -121,16 +122,24 @@ public class BrowserInspectionService {
                 hasHorizontalOverflow,
                 overflowElements,
                 headings,
-                counts: { buttons, links, inputs, forms, images: imgs.length, brokenImages: brokenImages.length, visibleInteractive },
+                counts: { buttons, links, inputs, forms, canvases, images: imgs.length, brokenImages: brokenImages.length, visibleInteractive },
                 layoutIssues,
                 textSample
               });
             })()
             """;
 
+    private static final int MAX_ACTIONS_PER_INSPECTION = 15;
+
     private final DevBuddyProperties properties;
     private final WorkspaceGuard workspaceGuard;
     private final ObjectMapper objectMapper;
+
+    public record BrowserAction(String type, String selector, String value, int waitMs) {
+    }
+
+    public record ActionOutcome(int step, String type, String target, boolean ok, String detail) {
+    }
 
     public record InspectionRequest(
             String url,
@@ -139,8 +148,20 @@ public class BrowserInspectionService {
             int viewportHeight,
             boolean includeMobile,
             int waitMs,
-            String waitSelector
+            String waitSelector,
+            List<BrowserAction> actions
     ) {
+        public InspectionRequest(
+                String url,
+                Path workspaceRoot,
+                int viewportWidth,
+                int viewportHeight,
+                boolean includeMobile,
+                int waitMs,
+                String waitSelector
+        ) {
+            this(url, workspaceRoot, viewportWidth, viewportHeight, includeMobile, waitMs, waitSelector, List.of());
+        }
     }
 
     public record ViewportResult(
@@ -302,23 +323,27 @@ public class BrowserInspectionService {
             cdp.send("Runtime.enable", Map.of());
             cdp.send("Log.enable", Map.of());
             cdp.send("Network.enable", Map.of());
+            cdp.send("DOM.enable", Map.of());
 
             Path screenshotsDir = request.workspaceRoot().toAbsolutePath().normalize()
                     .resolve(".devbuddy").resolve("screenshots");
             Files.createDirectories(screenshotsDir);
             String ts = FILE_TS_FORMAT.format(Instant.now());
 
+            List<ActionOutcome> actionOutcomes = new ArrayList<>();
             List<ViewportResult> viewports = new ArrayList<>();
             ViewportResult desktop = captureViewport(
                     cdp, targetUri.toString(), "desktop", width, height, false,
-                    waitMs, request.waitSelector(), timeoutSeconds, screenshotsDir, ts, true
+                    waitMs, request.waitSelector(), timeoutSeconds, screenshotsDir, ts, true,
+                    request.actions(), request.workspaceRoot(), actionOutcomes
             );
             viewports.add(desktop);
 
             if (request.includeMobile()) {
                 ViewportResult mobile = captureViewport(
                         cdp, targetUri.toString(), "mobile", MOBILE_WIDTH, MOBILE_HEIGHT, true,
-                        Math.min(waitMs, 1500), request.waitSelector(), timeoutSeconds, screenshotsDir, ts, false
+                        Math.min(waitMs, 1500), request.waitSelector(), timeoutSeconds, screenshotsDir, ts, false,
+                        List.of(), request.workspaceRoot(), null
                 );
                 viewports.add(mobile);
             }
@@ -333,6 +358,7 @@ public class BrowserInspectionService {
                     targetUri.toString(),
                     cdp.mainDocumentStatus.get(),
                     viewports,
+                    actionOutcomes,
                     consoleErrors,
                     cdp.consoleWarnings,
                     jsExceptions,
@@ -380,7 +406,10 @@ public class BrowserInspectionService {
             int timeoutSeconds,
             Path screenshotsDir,
             String timestamp,
-            boolean navigate
+            boolean navigate,
+            List<BrowserAction> actions,
+            Path workspaceRoot,
+            List<ActionOutcome> actionOutcomesOut
     ) throws Exception {
         Map<String, Object> metrics = new LinkedHashMap<>();
         metrics.put("width", width);
@@ -407,6 +436,10 @@ public class BrowserInspectionService {
         }
         Thread.sleep(waitMs);
 
+        if (actions != null && !actions.isEmpty() && actionOutcomesOut != null) {
+            executeActions(cdp, actions, workspaceRoot, actionOutcomesOut);
+        }
+
         JsonNode evalResult = cdp.send("Runtime.evaluate", Map.of(
                 "expression", DOM_AUDIT_JS,
                 "returnByValue", true
@@ -432,24 +465,258 @@ public class BrowserInspectionService {
     }
 
     private void waitForSelector(CdpSession cdp, String selector, long maxWaitMs) {
+        awaitSelectorFound(cdp, selector, maxWaitMs);
+    }
+
+    private boolean awaitSelectorFound(CdpSession cdp, String selector, long maxWaitMs) {
         long deadline = System.currentTimeMillis() + maxWaitMs;
         String escaped;
         try {
             escaped = objectMapper.writeValueAsString(selector);
         } catch (Exception e) {
-            return;
+            return false;
         }
         String js = "Boolean(document.querySelector(" + escaped + "))";
         while (System.currentTimeMillis() < deadline) {
             try {
                 JsonNode res = cdp.send("Runtime.evaluate", Map.of("expression", js, "returnByValue", true));
                 if (res.path("result").path("value").asBoolean(false)) {
-                    return;
+                    return true;
                 }
                 Thread.sleep(200);
             } catch (Exception e) {
-                return;
+                return false;
             }
+        }
+        return false;
+    }
+
+    private void executeActions(
+            CdpSession cdp,
+            List<BrowserAction> actions,
+            Path workspaceRoot,
+            List<ActionOutcome> outcomes
+    ) {
+        int limit = Math.min(actions.size(), MAX_ACTIONS_PER_INSPECTION);
+        for (int i = 0; i < limit; i++) {
+            BrowserAction action = actions.get(i);
+            int step = i + 1;
+            String type = action.type() == null ? "" : action.type().trim().toLowerCase(Locale.ROOT);
+            String selector = action.selector() == null ? "" : action.selector().trim();
+            String value = action.value() == null ? "" : action.value();
+            String target = !selector.isEmpty() ? selector : value;
+            boolean shouldSettle = true;
+
+            try {
+                switch (type) {
+                    case "click" -> outcomes.add(runJsAction(cdp, step, type, selector, """
+                            (() => {
+                              const el = document.querySelector(%s);
+                              if (!el) return { ok: false, detail: 'Elemento não encontrado' };
+                              el.scrollIntoView({ block: 'center', behavior: 'instant' });
+                              el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+                              el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                              el.click();
+                              el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                              el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+                              return { ok: true, detail: 'Clique executado em ' + el.tagName.toLowerCase() };
+                            })()
+                            """.formatted(toJsString(selector))));
+                    case "type" -> outcomes.add(runJsAction(cdp, step, type, selector, """
+                            (() => {
+                              const el = document.querySelector(%s);
+                              if (!el) return { ok: false, detail: 'Elemento não encontrado' };
+                              el.focus();
+                              const val = %s;
+                              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                              if (setter) setter.call(el, val); else el.value = val;
+                              el.dispatchEvent(new Event('input', { bubbles: true }));
+                              el.dispatchEvent(new Event('change', { bubbles: true }));
+                              return { ok: true, detail: 'Texto preenchido (' + val.length + ' chars)' };
+                            })()
+                            """.formatted(toJsString(selector), toJsString(value))));
+                    case "select" -> outcomes.add(runJsAction(cdp, step, type, selector, """
+                            (() => {
+                              const el = document.querySelector(%s);
+                              if (!el) return { ok: false, detail: 'Select não encontrado' };
+                              el.value = %s;
+                              el.dispatchEvent(new Event('change', { bubbles: true }));
+                              return { ok: true, detail: 'Valor selecionado: ' + el.value };
+                            })()
+                            """.formatted(toJsString(selector), toJsString(value))));
+                    case "upload_file" -> outcomes.add(runUploadFileAction(cdp, step, selector, value, workspaceRoot));
+                    case "press_key" -> outcomes.add(runJsAction(cdp, step, type, target, """
+                            (() => {
+                              const key = %s;
+                              const target = document.activeElement || window;
+                              target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+                              target.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
+                              return { ok: true, detail: 'Tecla enviada: ' + key };
+                            })()
+                            """.formatted(toJsString(value))));
+                    case "wait_ms" -> {
+                        shouldSettle = false;
+                        int ms = Math.clamp(action.waitMs() > 0 ? action.waitMs() : parseIntOrDefault(value, 500), 50, 5000);
+                        Thread.sleep(ms);
+                        outcomes.add(new ActionOutcome(step, type, ms + "ms", true, "Aguardado " + ms + "ms"));
+                    }
+                    case "wait_selector" -> {
+                        shouldSettle = false;
+                        int maxMs = Math.clamp(action.waitMs() > 0 ? action.waitMs() : 5000, 200, 10000);
+                        boolean found = awaitSelectorFound(cdp, selector, maxMs);
+                        outcomes.add(new ActionOutcome(step, type, selector, found,
+                                found ? "Seletor encontrado" : "Timeout aguardando seletor (" + maxMs + "ms)"));
+                    }
+                    case "assert_text" -> {
+                        shouldSettle = false;
+                        String targetSelector = selector.isEmpty() ? "body" : selector;
+                        outcomes.add(runJsAction(cdp, step, type, targetSelector, """
+                                (() => {
+                                  const el = document.querySelector(%s);
+                                  if (!el) return { ok: false, detail: 'Elemento não encontrado' };
+                                  const expected = %s;
+                                  const actual = (el.innerText || el.textContent || '');
+                                  const found = actual.toLowerCase().includes(expected.toLowerCase());
+                                  return { ok: found, detail: found ? 'Texto encontrado: ' + expected : 'Texto não encontrado: ' + expected };
+                                })()
+                                """.formatted(toJsString(targetSelector), toJsString(value))));
+                    }
+                    case "check_canvas" -> {
+                        shouldSettle = false;
+                        String canvasSelector = selector.isEmpty() ? "canvas" : selector;
+                        outcomes.add(runJsAction(cdp, step, type, canvasSelector, """
+                                (() => {
+                                  const c = document.querySelector(%s);
+                                  if (!c) return { ok: false, detail: 'Canvas não encontrado' };
+                                  const r = c.getBoundingClientRect();
+                                  if (c.width <= 0 || c.height <= 0 || r.width <= 0 || r.height <= 0) {
+                                    return { ok: false, detail: 'Canvas sem dimensões visíveis (' + c.width + 'x' + c.height + ', rect ' + Math.round(r.width) + 'x' + Math.round(r.height) + ')' };
+                                  }
+                                  try {
+                                    const ctx = c.getContext('2d');
+                                    if (ctx) {
+                                      const sw = Math.min(c.width, 16);
+                                      const sh = Math.min(c.height, 16);
+                                      const seen = new Set();
+                                      for (let gx = 0; gx < sw; gx++) {
+                                        for (let gy = 0; gy < sh; gy++) {
+                                          const x = Math.min(c.width - 1, Math.floor((gx + 0.5) * c.width / sw));
+                                          const y = Math.min(c.height - 1, Math.floor((gy + 0.5) * c.height / sh));
+                                          const d = ctx.getImageData(x, y, 1, 1).data;
+                                          seen.add(d[0] + ',' + d[1] + ',' + d[2] + ',' + d[3]);
+                                        }
+                                      }
+                                      return {
+                                        ok: true,
+                                        detail: c.width + 'x' + c.height + ' (2D), hasNonUniformPixels=' + (seen.size > 1) + ', distinctSamples=' + seen.size
+                                      };
+                                    }
+                                    const dataUrlLen = c.toDataURL('image/png').length;
+                                    return { ok: true, detail: c.width + 'x' + c.height + ' (non-2D/WebGL), pngDataUrlChars=' + dataUrlLen };
+                                  } catch (err) {
+                                    return { ok: true, detail: c.width + 'x' + c.height + ' (canvas ativo; leitura de pixels restrita: ' + err.message + ')' };
+                                  }
+                                })()
+                                """.formatted(toJsString(canvasSelector))));
+                    }
+                    default -> {
+                        shouldSettle = false;
+                        outcomes.add(new ActionOutcome(step, type, target, false, "Tipo de ação inválido: " + type));
+                    }
+                }
+
+                if (shouldSettle) {
+                    int settleMs = Math.clamp(action.waitMs() > 0 ? action.waitMs() : 250, 50, 3000);
+                    Thread.sleep(settleMs);
+                }
+            } catch (Exception e) {
+                outcomes.add(new ActionOutcome(step, type, target, false, "Erro: " + e.getMessage()));
+            }
+        }
+    }
+
+    private ActionOutcome runJsAction(CdpSession cdp, int step, String type, String target, String js) throws Exception {
+        JsonNode eval = cdp.send("Runtime.evaluate", Map.of(
+                "expression", js,
+                "returnByValue", true
+        ));
+        if (eval.has("exceptionDetails")) {
+            String err = eval.path("exceptionDetails").path("text").asString("JS error");
+            return new ActionOutcome(step, type, target, false, err);
+        }
+        JsonNode val = eval.path("result").path("value");
+        boolean ok = val.path("ok").asBoolean(false);
+        String detail = val.path("detail").asString(ok ? "OK" : "Falhou");
+        return new ActionOutcome(step, type, target, ok, detail);
+    }
+
+    private ActionOutcome runUploadFileAction(
+            CdpSession cdp,
+            int step,
+            String selector,
+            String fileArg,
+            Path workspaceRoot
+    ) throws Exception {
+        if (selector == null || selector.isBlank()) {
+            return new ActionOutcome(step, "upload_file", fileArg, false, "Seletor do <input type=\"file\"> não informado");
+        }
+        if (fileArg == null || fileArg.isBlank()) {
+            return new ActionOutcome(step, "upload_file", selector, false, "Caminho do arquivo ('value') não informado");
+        }
+        if (workspaceRoot == null) {
+            return new ActionOutcome(step, "upload_file", selector, false, "Workspace não definido para upload seguro");
+        }
+        Path safeFile;
+        try {
+            safeFile = workspaceGuard.resolveSafe(workspaceRoot, fileArg.trim());
+        } catch (SecurityException e) {
+            return new ActionOutcome(step, "upload_file", selector, false, e.getMessage());
+        }
+        if (!Files.isRegularFile(safeFile)) {
+            return new ActionOutcome(step, "upload_file", selector, false, "Arquivo não encontrado no workspace: " + fileArg);
+        }
+
+        JsonNode doc = cdp.send("DOM.getDocument", Map.of("depth", 1));
+        int rootNodeId = doc.path("root").path("nodeId").asInt(0);
+        if (rootNodeId <= 0) {
+            return new ActionOutcome(step, "upload_file", selector, false, "Não foi possível obter o nó raiz do DOM");
+        }
+        JsonNode q = cdp.send("DOM.querySelector", Map.of(
+                "nodeId", rootNodeId,
+                "selector", selector
+        ));
+        int nodeId = q.path("nodeId").asInt(0);
+        if (nodeId <= 0) {
+            return new ActionOutcome(step, "upload_file", selector, false, "Input file não encontrado: " + selector);
+        }
+
+        cdp.send("DOM.setFileInputFiles", Map.of(
+                "files", List.of(safeFile.toAbsolutePath().normalize().toString()),
+                "nodeId", nodeId
+        ));
+        cdp.send("Runtime.evaluate", Map.of(
+                "expression", "(() => { const el = document.querySelector(" + toJsString(selector)
+                        + "); if (el) el.dispatchEvent(new Event('change', { bubbles: true })); })()",
+                "returnByValue", true
+        ));
+        return new ActionOutcome(step, "upload_file", selector, true,
+                "Arquivo anexado: " + workspaceGuard.relativize(workspaceRoot, safeFile));
+    }
+
+    private String toJsString(String raw) {
+        try {
+            return objectMapper.writeValueAsString(raw == null ? "" : raw);
+        } catch (Exception e) {
+            return "\"\"";
+        }
+    }
+
+    private int parseIntOrDefault(String raw, int fallback) {
+        try {
+            return Integer.parseInt(raw == null ? "" : raw.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
         }
     }
 
@@ -457,6 +724,7 @@ public class BrowserInspectionService {
             String targetUrl,
             Integer mainStatus,
             List<ViewportResult> viewports,
+            List<ActionOutcome> actionOutcomes,
             List<String> consoleErrors,
             List<String> consoleWarnings,
             List<String> jsExceptions,
@@ -497,6 +765,19 @@ public class BrowserInspectionService {
             }
         }
 
+        if (actionOutcomes != null && !actionOutcomes.isEmpty()) {
+            sb.append("\n#### Ações Interativas Executadas\n");
+            for (ActionOutcome ao : actionOutcomes) {
+                sb.append("- ").append(ao.step()).append(". [")
+                        .append(ao.ok() ? "OK" : "FAIL").append("] `")
+                        .append(ao.type()).append("`");
+                if (ao.target() != null && !ao.target().isBlank()) {
+                    sb.append(" (").append(ao.target()).append(")");
+                }
+                sb.append(": ").append(ao.detail()).append("\n");
+            }
+        }
+
         for (ViewportResult vp : viewports) {
             JsonNode a = vp.audit();
             sb.append("\n#### Viewport ").append(vp.label()).append(" (").append(vp.width()).append("x").append(vp.height()).append(")\n");
@@ -511,6 +792,7 @@ public class BrowserInspectionService {
                     .append(", links=").append(counts.path("links").asInt())
                     .append(", inputs=").append(counts.path("inputs").asInt())
                     .append(", forms=").append(counts.path("forms").asInt())
+                    .append(", canvases=").append(counts.path("canvases").asInt())
                     .append(", images=").append(counts.path("images").asInt())
                     .append(", brokenImages=").append(counts.path("brokenImages").asInt())
                     .append(", visibleInteractive=").append(counts.path("visibleInteractive").asInt())

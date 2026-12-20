@@ -54,6 +54,7 @@ public class GoalOrchestrator {
     private final ObjectMapper objectMapper;
     private final DevBuddyProperties properties;
     private final BackgroundProcessManager backgroundProcessManager;
+    private final UserInteractionService userInteractionService;
 
     public GoalOrchestrator(
             AgentOrchestrator orchestrator,
@@ -70,7 +71,27 @@ public class GoalOrchestrator {
         this(
                 orchestrator, systemPromptBuilder, skillService, gitCheckpointService,
                 persistenceService, eventBusService, approvalService, fallbackParser,
-                objectMapper, properties, new BackgroundProcessManager()
+                objectMapper, properties, new BackgroundProcessManager(), new UserInteractionService(eventBusService)
+        );
+    }
+
+    public GoalOrchestrator(
+            AgentOrchestrator orchestrator,
+            SystemPromptBuilder systemPromptBuilder,
+            SkillService skillService,
+            GitCheckpointService gitCheckpointService,
+            SessionPersistenceService persistenceService,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            FallbackToolCallParser fallbackParser,
+            ObjectMapper objectMapper,
+            DevBuddyProperties properties,
+            BackgroundProcessManager backgroundProcessManager
+    ) {
+        this(
+                orchestrator, systemPromptBuilder, skillService, gitCheckpointService,
+                persistenceService, eventBusService, approvalService, fallbackParser,
+                objectMapper, properties, backgroundProcessManager, new UserInteractionService(eventBusService)
         );
     }
 
@@ -86,7 +107,8 @@ public class GoalOrchestrator {
             FallbackToolCallParser fallbackParser,
             ObjectMapper objectMapper,
             DevBuddyProperties properties,
-            BackgroundProcessManager backgroundProcessManager
+            BackgroundProcessManager backgroundProcessManager,
+            UserInteractionService userInteractionService
     ) {
         this.orchestrator = orchestrator;
         this.systemPromptBuilder = systemPromptBuilder;
@@ -101,6 +123,9 @@ public class GoalOrchestrator {
         this.backgroundProcessManager = backgroundProcessManager != null
                 ? backgroundProcessManager
                 : new BackgroundProcessManager();
+        this.userInteractionService = userInteractionService != null
+                ? userInteractionService
+                : new UserInteractionService(eventBusService);
     }
 
     public void runGoal(AgentSession session, String userPrompt) {
@@ -122,8 +147,16 @@ public class GoalOrchestrator {
         try {
             GoalState goal = session.getGoalState();
             if (goal == null || goal.isCompleted() || goal.getMilestones().isEmpty()) {
+                String previousUiSpec = (goal != null && goal.getUiSpec() != null && !goal.getUiSpec().isBlank())
+                        ? goal.getUiSpec()
+                        : null;
+                String previousContract = (goal != null && goal.getArchitectureContract() != null && !goal.getArchitectureContract().isBlank())
+                        ? goal.getArchitectureContract()
+                        : null;
                 goal = GoalState.builder()
                         .goalPrompt(userPrompt)
+                        .uiSpec(previousUiSpec)
+                        .architectureContract(previousContract)
                         .active(true)
                         .paused(false)
                         .completed(false)
@@ -154,6 +187,7 @@ public class GoalOrchestrator {
         } finally {
             backgroundProcessManager.stopAllForSession(session.getId());
             approvalService.cancelAllForSession(session.getId());
+            userInteractionService.cancelAllForSession(session.getId());
             session.setActiveCancellation(null);
             if (session.getStatus() != AgentSession.Status.ERROR) {
                 orchestrator.setSessionStatus(session, AgentSession.Status.IDLE);
@@ -196,6 +230,7 @@ public class GoalOrchestrator {
         } finally {
             backgroundProcessManager.stopAllForSession(session.getId());
             approvalService.cancelAllForSession(session.getId());
+            userInteractionService.cancelAllForSession(session.getId());
             session.setActiveCancellation(null);
             if (session.getStatus() != AgentSession.Status.ERROR) {
                 orchestrator.setSessionStatus(session, AgentSession.Status.IDLE);
@@ -216,6 +251,9 @@ public class GoalOrchestrator {
 
         if (useGit) {
             useGit = gitCheckpointService.ensureRepository(workspaceRoot);
+            if (useGit && (goal.getBaselineCommitHash() == null || goal.getBaselineCommitHash().isBlank())) {
+                gitCheckpointService.getHeadHash(workspaceRoot).ifPresent(goal::setBaselineCommitHash);
+            }
         }
 
         String plannerModel = orchestrator.resolvePlannerModel(session);
@@ -224,15 +262,35 @@ public class GoalOrchestrator {
         String reviewerBaseUrl = orchestrator.resolveReviewerBaseUrl(session);
         String workerModel = orchestrator.resolveWorkerModel(session);
 
-        // Phase 1: Architect decomposition if milestones have not been generated yet.
+        // Phase 1: Architect decomposition (with optional pre-plan Human-in-the-Loop clarification + uiSpec).
         if (goal.getMilestones().isEmpty()) {
             emitGoalEvent(session, goal);
+            int interactionTimeout = properties.getGoal().getUserInteractionTimeoutSeconds();
+            boolean allowClarification = properties.getGoal().isEnablePrePlanClarification() && interactionTimeout >= 0;
+            boolean existingProject = hasExistingProjectFiles(workspaceRoot);
+            StringBuilder architectTask = new StringBuilder();
+            if (existingProject) {
+                architectTask.append("CONTEXTO: Este workspace JÁ POSSUI um PROJETO EXISTENTE. ")
+                        .append("Se o pedido do usuário for uma correção, melhoria ou adição pontual, crie APENAS 1 a 3 marcos cirúrgicos modificando os arquivos existentes (usando `edit_file`) — ")
+                        .append("NÃO recrie o projeto do zero nem crie páginas HTML paralelas/duplicadas.\n\n");
+            }
+            if (goal.getUiSpec() != null && !goal.getUiSpec().isBlank()) {
+                architectTask.append("DIREÇÃO VISUAL EXISTENTE (`uiSpec`):\n")
+                        .append(goal.getUiSpec())
+                        .append("\n\n");
+            }
+            if (goal.getArchitectureContract() != null && !goal.getArchitectureContract().isBlank()) {
+                architectTask.append("CONTRATO ARQUITETURAL EXISTENTE (`architectureContract`):\n")
+                        .append(goal.getArchitectureContract())
+                        .append("\n\n");
+            }
+            architectTask.append("Objetivo do usuário:\n").append(goal.getGoalPrompt())
+                    .append("\n\nInspecione o workspace (e pesquise na web se precisar escolher bibliotecas/engines reais) e retorne o JSON com os marcos ordenados.");
             AgentOrchestrator.WorkerOutcome architectOutcome = orchestrator.runIsolatedWorker(
                     session,
                     "architect",
-                    systemPromptBuilder.buildArchitectPrompt(workspaceRoot.toString(), skillsBlock),
-                    "Objetivo do usuário:\n" + goal.getGoalPrompt()
-                            + "\n\nInspecione o workspace (e pesquise na web se precisar escolher bibliotecas/engines reais) e retorne o JSON com os marcos ordenados.",
+                    systemPromptBuilder.buildArchitectPrompt(workspaceRoot.toString(), skillsBlock, allowClarification),
+                    architectTask.toString(),
                     true,
                     14,
                     forceAutoApprove,
@@ -244,6 +302,49 @@ public class GoalOrchestrator {
             );
             cancel.throwIfCancelled();
 
+            if (allowClarification) {
+                UserInteractionService.InteractionRequest clarification = parseClarificationRequest(
+                        architectOutcome.finalAnswer(), interactionTimeout);
+                if (clarification != null) {
+                    UserInteractionService.InteractionResponse answer = awaitInteraction(
+                            session, "architect", clarification, cancel);
+                    cancel.throwIfCancelled();
+                    if (answer.cancelled()) {
+                        throw new CancellationToken.CancellationException("Execução cancelada pelo usuário.");
+                    }
+                    String decisionText = formatDecisionText(answer);
+                    recordUserDecision(goal, workspaceRoot, "clarification", clarification.question(), answer);
+                    emitGoalEvent(session, goal);
+                    persist(session);
+
+                    architectOutcome = orchestrator.runIsolatedWorker(
+                            session,
+                            "architect",
+                            systemPromptBuilder.buildArchitectPrompt(workspaceRoot.toString(), skillsBlock, false),
+                            "Objetivo do usuário:\n" + goal.getGoalPrompt()
+                                    + "\n\nDECISÃO DO USUÁRIO (esclarecimento pré-plano):\n" + decisionText
+                                    + "\n\nAgora retorne o JSON com `uiSpec` (se houver UI) e os marcos ordenados.",
+                            true,
+                            14,
+                            forceAutoApprove,
+                            false,
+                            plannerModel,
+                            plannerBaseUrl,
+                            initialImages,
+                            cancel
+                    );
+                    cancel.throwIfCancelled();
+                }
+            }
+
+            String uiSpec = extractJsonStringField(architectOutcome.finalAnswer(), "uiSpec");
+            if (!uiSpec.isEmpty()) {
+                goal.setUiSpec(uiSpec);
+            }
+            String architectureContract = extractJsonStringField(architectOutcome.finalAnswer(), "architectureContract");
+            if (!architectureContract.isEmpty()) {
+                goal.setArchitectureContract(architectureContract);
+            }
             List<Milestone> parsedMilestones = parseMilestones(architectOutcome.finalAnswer(), goal.getGoalPrompt());
             goal.setMilestones(new ArrayList<>(parsedMilestones));
             goal.setCurrentMilestoneIndex(0);
@@ -269,7 +370,7 @@ public class GoalOrchestrator {
             for (int idx = 0; idx < goal.getMilestones().size(); idx++) {
                 cancel.throwIfCancelled();
                 Milestone milestone = goal.getMilestones().get(idx);
-                if ("done".equals(milestone.getStatus())) {
+                if ("done".equals(milestone.getStatus()) || "skipped".equals(milestone.getStatus())) {
                     continue;
                 }
 
@@ -316,10 +417,15 @@ public class GoalOrchestrator {
                         String reason = workerOutcome.hitCircuitBreaker()
                                 ? "circuit breaker atingido"
                                 : "limite de iterações atingido sem conclusão";
+                        String rescueAgentName = reviewOnlyAtEnd
+                                ? "orchestrator-rescue-m" + (idx + 1)
+                                : "qa-rescue-m" + (idx + 1);
+                        String rescueModel = reviewOnlyAtEnd ? plannerModel : reviewerModel;
+                        String rescueBaseUrl = reviewOnlyAtEnd ? plannerBaseUrl : reviewerBaseUrl;
                         lastFailureNote = handleFailedAttemptWithRescue(
                                 session, goal, idx, attempt, maxAttempts, reason, workerOutcome.finalAnswer(),
                                 workspaceRoot, skillsBlock, useGit, baselineHash,
-                                forceAutoApprove, !reviewOnlyAtEnd, reviewerModel, reviewerBaseUrl, cancel
+                                forceAutoApprove, true, rescueAgentName, rescueModel, rescueBaseUrl, cancel
                         );
                         continue;
                     }
@@ -425,7 +531,7 @@ public class GoalOrchestrator {
                                 lastFailureNote = handleFailedAttemptWithRescue(
                                         session, goal, idx, attempt, maxAttempts, reason, polishOutcome.finalAnswer(),
                                         workspaceRoot, skillsBlock, useGit, baselineHash,
-                                        forceAutoApprove, !reviewOnlyAtEnd, reviewerModel, reviewerBaseUrl, cancel
+                                        forceAutoApprove, true, "qa-rescue-m" + (idx + 1), reviewerModel, reviewerBaseUrl, cancel
                                 );
                                 reviewPassed = false;
                                 break;
@@ -455,10 +561,11 @@ public class GoalOrchestrator {
                     milestone.setStatus("done");
                     goal.setUpdatedAt(Instant.now());
                     syncPlanFromGoal(session, goal);
+                    String summaryExcerpt = compactProgressSummary(milestone.getSummary(), 450);
                     writeProgressLog(workspaceRoot, goal,
                             "Marco " + (idx + 1) + " concluído (" + milestone.getTitle() + ")"
                                     + (milestone.getCheckpointHash() != null ? " [commit " + milestone.getCheckpointHash() + "]" : "")
-                                    + ".");
+                                    + (summaryExcerpt.isEmpty() ? "." : " — Resumo: " + summaryExcerpt));
                     emitGoalEvent(session, goal);
                     persist(session);
                     milestoneCompleted = true;
@@ -467,6 +574,88 @@ public class GoalOrchestrator {
 
                 if (!milestoneCompleted) {
                     milestone = goal.getMilestones().get(idx);
+                    int interactionTimeout = properties.getGoal().getUserInteractionTimeoutSeconds();
+                    if (interactionTimeout >= 0) {
+                        UserInteractionService.InteractionRequest escalationReq = new UserInteractionService.InteractionRequest(
+                                "escalation",
+                                "Bloqueio no marco " + (idx + 1) + ": " + milestone.getTitle(),
+                                "O Dev atingiu o limite de " + maxAttempts + " tentativa(s). " + compactProgressSummary(lastFailureNote, 360),
+                                "Como deseja prosseguir?",
+                                List.of(
+                                        new UserInteractionService.InteractionOption("pause", "Pausar meta (Recomendada)", "Preserva checkpoints Git para você revisar", true),
+                                        new UserInteractionService.InteractionOption("retry", "Tentar mais 1 vez", "Executa nova tentativa com as orientações atuais", false),
+                                        new UserInteractionService.InteractionOption("skip", "Pular este marco", "Avança para o próximo marco do plano", false)
+                                ),
+                                "Pausar evita gastar tentativas em loop quando o erro pode precisar de ajuste manual.",
+                                List.of(),
+                                "pause",
+                                interactionTimeout
+                        );
+                        UserInteractionService.InteractionResponse escResp = awaitInteraction(session, "main", escalationReq, cancel);
+                        cancel.throwIfCancelled();
+                        if (escResp.cancelled()) {
+                            throw new CancellationToken.CancellationException("Execução cancelada pelo usuário.");
+                        }
+                        recordUserDecision(goal, workspaceRoot, "escalation", escalationReq.question(), escResp);
+                        emitGoalEvent(session, goal);
+                        persist(session);
+
+                        if ("skip".equals(escResp.selectedOptionId())) {
+                            milestone.setStatus("skipped");
+                            goal.setUpdatedAt(Instant.now());
+                            syncPlanFromGoal(session, goal);
+                            writeProgressLog(workspaceRoot, goal, "Marco " + (idx + 1) + " pulado por decisão do usuário (" + milestone.getTitle() + ").");
+                            emitGoalEvent(session, goal);
+                            persist(session);
+                            continue;
+                        }
+                        if ("retry".equals(escResp.selectedOptionId())
+                                || (escResp.customText() != null && !escResp.customText().isBlank())) {
+                            milestone.setStatus("in_progress");
+                            milestone.setAttempts(milestone.getAttempts() + 1);
+                            syncPlanFromGoal(session, goal);
+                            emitGoalEvent(session, goal);
+                            String extraNote = lastFailureNote + "\n\nINSTRUÇÃO DO USUÁRIO:\n" + formatDecisionText(escResp);
+                            String retryPrompt = buildMilestoneTaskPrompt(
+                                    goal, milestone, idx + 1, goal.getMilestones().size(), readProgressLog(workspaceRoot), extraNote);
+                            boolean strictTests = milestone.getVerificationCommand() != null
+                                    && milestone.getVerificationCommand().toLowerCase().contains("test");
+                            AgentOrchestrator.WorkerOutcome retryOutcome = orchestrator.runIsolatedWorker(
+                                    session,
+                                    "worker-m" + (idx + 1),
+                                    systemPromptBuilder.buildMilestoneWorkerPrompt(workspaceRoot.toString(), skillsBlock),
+                                    retryPrompt,
+                                    false,
+                                    maxIterPerMilestone,
+                                    forceAutoApprove,
+                                    strictTests,
+                                    workerModel,
+                                    null,
+                                    initialImages,
+                                    cancel
+                            );
+                            cancel.throwIfCancelled();
+                            if (retryOutcome.completedCleanly()) {
+                                backgroundProcessManager.stopAllForSession(session.getId());
+                                if (useGit) {
+                                    gitCheckpointService.createCheckpoint(workspaceRoot,
+                                            "devbuddy: milestone " + (idx + 1) + " - " + milestone.getTitle())
+                                            .ifPresent(milestone::setCheckpointHash);
+                                }
+                                milestone.setSummary(retryOutcome.finalAnswer());
+                                milestone.setStatus("done");
+                                goal.setUpdatedAt(Instant.now());
+                                syncPlanFromGoal(session, goal);
+                                writeProgressLog(workspaceRoot, goal,
+                                        "Marco " + (idx + 1) + " concluído após intervenção do usuário (" + milestone.getTitle() + ").");
+                                emitGoalEvent(session, goal);
+                                persist(session);
+                                continue;
+                            }
+                            lastFailureNote = extraNote + "\n\nTentativa extra falhou: " + retryOutcome.finalAnswer();
+                        }
+                    }
+
                     milestone.setStatus("failed");
                     goal.setPaused(true);
                     goal.setActive(false);
@@ -474,24 +663,33 @@ public class GoalOrchestrator {
                     syncPlanFromGoal(session, goal);
                     emitGoalEvent(session, goal);
                     String failReport = "Meta pausada no marco " + (idx + 1) + " (" + milestone.getTitle()
-                            + ") após " + maxAttempts + " tentativa(s). Os marcos anteriores permanecem salvos no Git do projeto.\n\n"
+                            + ") após " + milestone.getAttempts() + " tentativa(s). Os marcos anteriores permanecem salvos no Git do projeto.\n\n"
                             + lastFailureNote;
                     eventBusService.emit(session.getId(), "main", "assistant_done", Map.of("content", failReport));
                     return;
                 }
             }
 
-            if (!runGlobalFinalReview) {
-                break;
+            if (runGlobalFinalReview) {
+                boolean openedNewMilestones = runFinalReviewAndPolish(
+                        session, goal, workspaceRoot, skillsBlock, useGit,
+                        forceAutoApprove, maxIterPerMilestone, maxReviewRounds, plannerModel, plannerBaseUrl, workerModel,
+                        initialImages, finalCycle < maxFinalReplanCycles, cancel
+                );
+                if (openedNewMilestones) {
+                    continue;
+                }
             }
-            boolean openedNewMilestones = runFinalReviewAndPolish(
-                    session, goal, workspaceRoot, skillsBlock, useGit,
-                    forceAutoApprove, maxIterPerMilestone, plannerModel, plannerBaseUrl, workerModel,
-                    initialImages, finalCycle < maxFinalReplanCycles, cancel
+
+            // Phase 4: Conditional Designer/UX visual audit (only when UI screenshots exist).
+            boolean openedVisualMilestones = runDesignerUxReviewIfEligible(
+                    session, goal, workspaceRoot, skillsBlock, forceAutoApprove,
+                    plannerModel, plannerBaseUrl, finalCycle < maxFinalReplanCycles, cancel
             );
-            if (!openedNewMilestones) {
-                break;
+            if (openedVisualMilestones) {
+                continue;
             }
+            break;
         }
 
         goal.setCompleted(true);
@@ -523,6 +721,7 @@ public class GoalOrchestrator {
             boolean useGit,
             boolean forceAutoApprove,
             int maxIterPerMilestone,
+            int maxReviewRounds,
             String plannerModel,
             String plannerBaseUrl,
             String workerModel,
@@ -530,86 +729,98 @@ public class GoalOrchestrator {
             boolean allowNewMilestones,
             CancellationToken cancel
     ) {
-        StringBuilder completedSummary = new StringBuilder();
-        List<Milestone> all = goal.getMilestones();
-        for (int i = 0; i < all.size(); i++) {
-            Milestone m = all.get(i);
-            completedSummary.append(i + 1).append(". ").append(m.getTitle())
-                    .append(" — ").append(m.getSummary() == null || m.getSummary().isBlank() ? "(concluído)" : m.getSummary())
-                    .append("\n");
-        }
-        String diffSummary = useGit
-                ? gitCheckpointService.getDiffSummary(workspaceRoot, null)
-                : "(sem git — inspecione os arquivos diretamente)";
-        String finalReviewTask = """
-                OBJETIVO GLOBAL DO USUÁRIO:
-                %s
+        int rounds = Math.max(1, maxReviewRounds);
+        for (int reviewRound = 1; reviewRound <= rounds; reviewRound++) {
+            cancel.throwIfCancelled();
+            StringBuilder completedSummary = new StringBuilder();
+            List<Milestone> all = goal.getMilestones();
+            for (int i = 0; i < all.size(); i++) {
+                Milestone m = all.get(i);
+                completedSummary.append(i + 1).append(". ").append(m.getTitle())
+                        .append(" — ").append(m.getSummary() == null || m.getSummary().isBlank() ? "(concluído)" : m.getSummary())
+                        .append("\n");
+            }
+            String diffSummary = useGit
+                    ? gitCheckpointService.getDiffSummary(workspaceRoot, goal.getBaselineCommitHash())
+                    : "(sem git — inspecione os arquivos diretamente)";
+            String contractBlock = (goal.getArchitectureContract() == null || goal.getArchitectureContract().isBlank())
+                    ? ""
+                    : "\n\nCONTRATO ARQUITETURAL FIXO:\n" + goal.getArchitectureContract();
+            String finalReviewTask = """
+                    OBJETIVO GLOBAL DO USUÁRIO:
+                    %s%s
 
-                MARCOS CONCLUÍDOS PELO CODER:
-                %s
-
-                STATUS/DIFF ATUAL DO WORKSPACE:
-                %s
-
-                %s
-                """.formatted(
-                goal.getGoalPrompt(),
-                completedSummary.toString().trim(),
-                diffSummary,
-                allowNewMilestones
-                        ? "Avalie o projeto inteiro (Anti-Stub, arquitetura, UI/prints, testes e integração). Aprove (`VERDICT: APPROVED`), peça polimento rápido (`VERDICT: CHANGES_REQUESTED`) ou abra novos marcos (`VERDICT: NEW_MILESTONES` + JSON `newMilestones`) se faltar algo estrutural."
-                        : "Faça a revisão final completa (Anti-Stub, arquitetura, UI/prints, testes e bugs) antes de encerrar a meta (limite de replanejamento atingido; use `VERDICT: APPROVED` ou `VERDICT: CHANGES_REQUESTED`)."
-        );
-
-        List<String> reviewImages = mergeReviewImages(initialImages, session.snapshotInspectionScreenshots());
-        AgentOrchestrator.WorkerOutcome reviewOutcome = orchestrator.runIsolatedWorker(
-                session,
-                "reviewer-final",
-                systemPromptBuilder.buildFinalOrchestratorReviewPrompt(workspaceRoot.toString(), skillsBlock),
-                finalReviewTask,
-                true,
-                10,
-                forceAutoApprove,
-                false,
-                plannerModel,
-                plannerBaseUrl,
-                reviewImages,
-                cancel
-        );
-        cancel.throwIfCancelled();
-
-        String reviewText = reviewOutcome.finalAnswer() == null ? "" : reviewOutcome.finalAnswer().trim();
-        if (allowNewMilestones && appendNewMilestonesFromFinalReview(session, goal, reviewText, workspaceRoot)) {
-            return true;
-        }
-        if (reviewText.toUpperCase().contains("CHANGES_REQUESTED")) {
-            String polishTask = """
-                    O Orquestrador pediu ajustes na revisão final do projeto:
-
+                    MARCOS CONCLUÍDOS PELO CODER (rodada de revisão final %d/%d):
                     %s
 
-                    Aplique esses ajustes com foco cirúrgico, valide com testes reais e entregue o resumo final.
-                    """.formatted(reviewText);
-            orchestrator.runIsolatedWorker(
+                    STATUS/DIFF CONSOLIDADO DO WORKSPACE (desde o início da meta):
+                    %s
+
+                    %s
+                    """.formatted(
+                    goal.getGoalPrompt(),
+                    contractBlock,
+                    reviewRound, rounds,
+                    completedSummary.toString().trim(),
+                    diffSummary,
+                    allowNewMilestones
+                            ? "Avalie o projeto inteiro (Anti-Stub, arquitetura, UI/prints, testes e integração). Aprove (`VERDICT: APPROVED`), peça polimento rápido (`VERDICT: CHANGES_REQUESTED`) ou abra novos marcos (`VERDICT: NEW_MILESTONES` + JSON `newMilestones`) se faltar algo estrutural."
+                            : "Faça a revisão final completa (Anti-Stub, arquitetura, UI/prints, testes e bugs) antes de encerrar a meta (limite de replanejamento atingido; use `VERDICT: APPROVED` ou `VERDICT: CHANGES_REQUESTED`)."
+            );
+
+            String reviewerName = reviewRound == 1 ? "reviewer-final" : "reviewer-final-r" + reviewRound;
+            List<String> reviewImages = mergeReviewImages(initialImages, session.snapshotInspectionScreenshots());
+            AgentOrchestrator.WorkerOutcome reviewOutcome = orchestrator.runIsolatedWorker(
                     session,
-                    "polish-final",
-                    systemPromptBuilder.buildMilestoneWorkerPrompt(workspaceRoot.toString(), skillsBlock),
-                    polishTask,
-                    false,
-                    maxIterPerMilestone,
-                    forceAutoApprove,
+                    reviewerName,
+                    systemPromptBuilder.buildFinalOrchestratorReviewPrompt(workspaceRoot.toString(), skillsBlock),
+                    finalReviewTask,
                     true,
-                    workerModel,
-                    null,
+                    18,
+                    forceAutoApprove,
+                    false,
+                    plannerModel,
+                    plannerBaseUrl,
+                    reviewImages,
                     cancel
             );
             cancel.throwIfCancelled();
-            if (useGit) {
-                gitCheckpointService.createCheckpoint(workspaceRoot, "devbuddy: final polish");
+
+            String reviewText = reviewOutcome.finalAnswer() == null ? "" : reviewOutcome.finalAnswer().trim();
+            if (allowNewMilestones && appendNewMilestonesFromFinalReview(session, goal, reviewText, workspaceRoot)) {
+                return true;
             }
-            writeProgressLog(workspaceRoot, goal, "Polimento final concluído após revisão do Orquestrador.");
-        } else {
+            if (reviewText.toUpperCase().contains("CHANGES_REQUESTED")) {
+                String polishName = reviewRound == 1 ? "polish-final" : "polish-final-r" + reviewRound;
+                String polishTask = """
+                        O Orquestrador pediu ajustes na revisão final do projeto (rodada %d/%d):
+
+                        %s
+
+                        Aplique esses ajustes com foco cirúrgico, valide com testes reais e entregue o resumo final.
+                        """.formatted(reviewRound, rounds, reviewText);
+                AgentOrchestrator.WorkerOutcome polishOutcome = orchestrator.runIsolatedWorker(
+                        session,
+                        polishName,
+                        systemPromptBuilder.buildMilestoneWorkerPrompt(workspaceRoot.toString(), skillsBlock),
+                        polishTask,
+                        false,
+                        maxIterPerMilestone,
+                        forceAutoApprove,
+                        true,
+                        workerModel,
+                        null,
+                        cancel
+                );
+                cancel.throwIfCancelled();
+                if (useGit && polishOutcome.completedCleanly()) {
+                    gitCheckpointService.createCheckpoint(workspaceRoot, "devbuddy: final polish");
+                }
+                writeProgressLog(workspaceRoot, goal, "Polimento final (rodada " + reviewRound + ") concluído após revisão do Orquestrador.");
+                continue;
+            }
             writeProgressLog(workspaceRoot, goal, "Revisão final aprovada pelo Orquestrador.");
+            break;
         }
         return false;
     }
@@ -629,7 +840,7 @@ public class GoalOrchestrator {
             return false;
         }
         int currentSize = goal.getMilestones().size();
-        List<Milestone> added = parseMilestoneList(arr, currentSize + 1, 6);
+        List<Milestone> added = parseMilestoneList(arr, currentSize + 1, 10);
         if (added == null || added.isEmpty()) {
             return false;
         }
@@ -655,6 +866,7 @@ public class GoalOrchestrator {
             Optional<String> baselineHash,
             boolean forceAutoApprove,
             boolean enableRescue,
+            String rescueAgentName,
             String plannerModel,
             String plannerBaseUrl,
             CancellationToken cancel
@@ -691,7 +903,7 @@ public class GoalOrchestrator {
 
             AgentOrchestrator.WorkerOutcome rescueOutcome = orchestrator.runIsolatedWorker(
                     session,
-                    "qa-rescue-m" + (idx + 1),
+                    rescueAgentName,
                     systemPromptBuilder.buildRescueOrchestratorPrompt(workspaceRoot.toString(), skillsBlock),
                     rescueTask,
                     true,
@@ -773,7 +985,7 @@ public class GoalOrchestrator {
         if (root == null || !root.has("remainingMilestones")) {
             return;
         }
-        List<Milestone> newTail = parseMilestoneList(root.get("remainingMilestones"), currentIdx + 2, 8);
+        List<Milestone> newTail = parseMilestoneList(root.get("remainingMilestones"), currentIdx + 2, 12);
         if (newTail == null) {
             return;
         }
@@ -823,7 +1035,7 @@ public class GoalOrchestrator {
         }
 
         if (root.has("remainingMilestones")) {
-            List<Milestone> newTail = parseMilestoneList(root.get("remainingMilestones"), currentIdx + 2, 8);
+            List<Milestone> newTail = parseMilestoneList(root.get("remainingMilestones"), currentIdx + 2, 12);
             if (newTail != null) {
                 replaceRemainingMilestones(goal, currentIdx, newTail);
                 updatedRemaining = true;
@@ -1024,6 +1236,17 @@ public class GoalOrchestrator {
         sb.append("Critérios de aceitação: ").append(milestone.getAcceptanceCriteria()).append("\n");
         sb.append("Comando de verificação sugerido: `").append(milestone.getVerificationCommand()).append("`\n");
 
+        if (goal.getArchitectureContract() != null && !goal.getArchitectureContract().isBlank()) {
+            sb.append("\nCONTRATO ARQUITETURAL (siga exatamente arquivos, rotas e contratos):\n")
+                    .append(goal.getArchitectureContract()).append("\n");
+        }
+        if (goal.getUiSpec() != null && !goal.getUiSpec().isBlank()) {
+            sb.append("\nDIREÇÃO VISUAL (uiSpec):\n").append(goal.getUiSpec()).append("\n");
+        }
+        String decisionsSummary = formatUserDecisionsSummary(goal);
+        if (!decisionsSummary.isBlank()) {
+            sb.append("\nDECISÕES DO USUÁRIO:\n").append(decisionsSummary).append("\n");
+        }
         if (!progressLog.isBlank()) {
             sb.append("\nPROGRESSO ANTERIOR (.devbuddy/progress.md):\n").append(progressLog).append("\n");
         }
@@ -1087,9 +1310,382 @@ public class GoalOrchestrator {
         }
         try {
             String text = Files.readString(logFile, StandardCharsets.UTF_8).trim();
-            return text.length() > 2500 ? text.substring(text.length() - 2500) : text;
+            return text.length() > 6000 ? text.substring(text.length() - 6000) : text;
         } catch (IOException e) {
             return "";
+        }
+    }
+
+    private boolean hasExistingProjectFiles(Path workspaceRoot) {
+        if (workspaceRoot == null || !Files.isDirectory(workspaceRoot)) {
+            return false;
+        }
+        return Files.exists(workspaceRoot.resolve("pom.xml"))
+                || Files.exists(workspaceRoot.resolve("package.json"))
+                || Files.exists(workspaceRoot.resolve("build.gradle"))
+                || Files.exists(workspaceRoot.resolve("build.gradle.kts"))
+                || Files.isDirectory(workspaceRoot.resolve("src/main"))
+                || Files.exists(workspaceRoot.resolve("index.html"));
+    }
+
+    private String compactProgressSummary(String summary, int maxChars) {
+        if (summary == null || summary.isBlank()) {
+            return "";
+        }
+        String normalized = summary.replaceAll("\\s+", " ").trim();
+        return normalized.length() > maxChars
+                ? normalized.substring(0, maxChars - 3) + "..."
+                : normalized;
+    }
+
+    private boolean runDesignerUxReviewIfEligible(
+            AgentSession session,
+            GoalState goal,
+            Path workspaceRoot,
+            String skillsBlock,
+            boolean forceAutoApprove,
+            String plannerModel,
+            String plannerBaseUrl,
+            boolean allowVisualReplan,
+            CancellationToken cancel
+    ) {
+        if (!properties.getGoal().isEnableDesignerReview() || goal.isVisualReviewCompleted()) {
+            return false;
+        }
+        List<String> screenshots = session.snapshotInspectionScreenshots();
+        if (screenshots.isEmpty()) {
+            return false;
+        }
+        List<String> boundedScreenshots = screenshots.size() > 4
+                ? List.copyOf(screenshots.subList(0, 4))
+                : List.copyOf(screenshots);
+
+        String designerModel = orchestrator.resolveDesignerModel(session);
+        String designerBaseUrl = orchestrator.resolveDesignerBaseUrl(session);
+        String designerTask = """
+                OBJETIVO DO USUÁRIO:
+                %s
+
+                DIREÇÃO VISUAL (uiSpec):
+                %s
+
+                Avalie esteticamente as capturas de tela anexadas e entregue seu veredito (`VERDICT: VISUAL_APPROVED`, `VERDICT: IMPROVEMENTS_PROPOSED` ou `VERDICT: VISUAL_CRITICAL`), até 6 melhorias/problemas objetivos e uma pergunta curta opcional iniciando com `QUESTION: `.
+                """.formatted(
+                goal.getGoalPrompt(),
+                (goal.getUiSpec() == null || goal.getUiSpec().isBlank()) ? "(não especificada)" : goal.getUiSpec()
+        );
+
+        AgentOrchestrator.WorkerOutcome designerOutcome = orchestrator.runIsolatedWorker(
+                session,
+                "designer-ux",
+                systemPromptBuilder.buildDesignerUxPrompt(workspaceRoot.toString(), skillsBlock),
+                designerTask,
+                true,
+                4,
+                forceAutoApprove,
+                false,
+                designerModel,
+                designerBaseUrl,
+                boundedScreenshots,
+                cancel
+        );
+        cancel.throwIfCancelled();
+
+        String critique = designerOutcome.finalAnswer() == null ? "" : designerOutcome.finalAnswer().trim();
+        String upper = critique.toUpperCase();
+        boolean critical = upper.contains("VISUAL_CRITICAL");
+        boolean imagesStripped = designerOutcome.imagesStripped();
+
+        String extractedQuestion = extractQuestionLine(critique);
+        String question = extractedQuestion.isEmpty()
+                ? "O resultado visual está de acordo com sua expectativa? Deseja aplicar as melhorias do Designer?"
+                : extractedQuestion;
+
+        String contextNote = imagesStripped
+                ? "⚠️ O modelo selecionado para Designer/UX (" + designerModel + ") não suporta imagens; avalie os screenshots abaixo diretamente.\n\n" + critique
+                : critique;
+
+        boolean recommendApply = critical && !imagesStripped && allowVisualReplan;
+        List<UserInteractionService.InteractionOption> options = allowVisualReplan
+                ? (recommendApply
+                ? List.of(
+                        new UserInteractionService.InteractionOption("apply", "Aplicar correções visuais (Recomendada)", "Orquestrador gera novos marcos visuais para o Dev", true),
+                        new UserInteractionService.InteractionOption("approve", "Aprovar visual atual e concluir", "Encerra a meta mantendo a UI atual", false))
+                : List.of(
+                        new UserInteractionService.InteractionOption("approve", "Aprovar visual atual e concluir (Recomendada)", "Encerra a meta mantendo a UI atual", true),
+                        new UserInteractionService.InteractionOption("apply", "Aplicar melhorias do Designer", "Orquestrador gera novos marcos visuais para o Dev", false)))
+                : List.of(
+                        new UserInteractionService.InteractionOption("approve", "Concluir meta (Recomendada)", "Limite de ciclos de replanejamento atingido", true));
+
+        String reason = imagesStripped
+                ? "Modelo sem visão: validação visual mantida com você antes de alterar o projeto."
+                : recommendApply
+                        ? "O Designer identificou problemas visuais críticos que prejudicam uso ou leitura."
+                        : "Melhorias opcionais não alteram escopo automaticamente sem sua aprovação.";
+
+        int interactionTimeout = properties.getGoal().getUserInteractionTimeoutSeconds();
+        UserInteractionService.InteractionResponse answer;
+        if (interactionTimeout >= 0) {
+            UserInteractionService.InteractionRequest req = new UserInteractionService.InteractionRequest(
+                    "visual_review",
+                    "Avaliação Visual (Designer/UX)",
+                    contextNote,
+                    question,
+                    options,
+                    reason,
+                    boundedScreenshots,
+                    recommendApply ? "apply" : "approve",
+                    interactionTimeout
+            );
+            answer = awaitInteraction(session, "designer-ux", req, cancel);
+            cancel.throwIfCancelled();
+            if (answer.cancelled()) {
+                throw new CancellationToken.CancellationException("Execução cancelada pelo usuário.");
+            }
+            recordUserDecision(goal, workspaceRoot, "visual_review", question, answer);
+            emitGoalEvent(session, goal);
+            persist(session);
+        } else {
+            answer = new UserInteractionService.InteractionResponse(
+                    "auto-disabled", recommendApply ? "apply" : "approve", "", "", true, false);
+        }
+
+        goal.setVisualReviewCompleted(true);
+        boolean wantsChanges = allowVisualReplan
+                && ("apply".equals(answer.selectedOptionId())
+                || (answer.customText() != null && !answer.customText().isBlank()));
+        if (!wantsChanges) {
+            writeProgressLog(workspaceRoot, goal, "Avaliação visual (Designer/UX) aprovada/encerrada.");
+            return false;
+        }
+
+        String visualReplanTask = """
+                OBJETIVO GLOBAL:
+                %s
+
+                AVALIAÇÃO DO DESIGNER/UX:
+                %s
+
+                FEEDBACK / DECISÃO DO USUÁRIO:
+                %s
+
+                Gere de 1 a 4 marcos atômicos para aplicar os ajustes visuais/UX solicitados e revalidar com testes e `inspect_web_page`.
+                """.formatted(goal.getGoalPrompt(), critique, formatDecisionText(answer));
+
+        AgentOrchestrator.WorkerOutcome visualPlanOutcome = orchestrator.runIsolatedWorker(
+                session,
+                "architect-visual",
+                systemPromptBuilder.buildVisualReplanArchitectPrompt(workspaceRoot.toString(), skillsBlock),
+                visualReplanTask,
+                true,
+                8,
+                forceAutoApprove,
+                false,
+                plannerModel,
+                plannerBaseUrl,
+                cancel
+        );
+        cancel.throwIfCancelled();
+
+        boolean added = appendNewMilestonesFromFinalReview(
+                session, goal, visualPlanOutcome.finalAnswer(), workspaceRoot);
+        if (added) {
+            session.clearInspectionScreenshots();
+            writeProgressLog(workspaceRoot, goal, "Novos marcos visuais criados pelo Orquestrador após Designer/UX + usuário.");
+            return true;
+        }
+        return false;
+    }
+
+    private UserInteractionService.InteractionResponse awaitInteraction(
+            AgentSession session,
+            String agentName,
+            UserInteractionService.InteractionRequest request,
+            CancellationToken cancel
+    ) {
+        orchestrator.setSessionStatus(session, AgentSession.Status.WAITING_APPROVAL);
+        try {
+            return userInteractionService.requestInteraction(session.getId(), agentName, request, cancel);
+        } finally {
+            if (!cancel.isCancelled()) {
+                orchestrator.setSessionStatus(session, AgentSession.Status.RUNNING);
+            }
+        }
+    }
+
+    private UserInteractionService.InteractionRequest parseClarificationRequest(String text, int timeoutSeconds) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        String candidate = extractJsonObject(text);
+        if (candidate == null) {
+            return null;
+        }
+        for (String attempt : List.of(candidate, fallbackParser.sanitizeLocalLlmJson(candidate))) {
+            try {
+                JsonNode root = objectMapper.readTree(attempt);
+                if (root == null || !root.isObject() || !root.path("needsClarification").asBoolean(false)) {
+                    continue;
+                }
+                String question = root.path("question").asString("").trim();
+                if (question.isEmpty()) {
+                    continue;
+                }
+                String context = root.path("context").asString("").trim();
+                String reason = root.path("recommendationReason").asString("").trim();
+                List<UserInteractionService.InteractionOption> options = new ArrayList<>();
+                JsonNode optsArr = root.get("options");
+                if (optsArr != null && optsArr.isArray()) {
+                    int idx = 1;
+                    for (JsonNode optNode : optsArr) {
+                        String label = optNode.path("label").asString("").trim();
+                        if (label.isEmpty()) {
+                            continue;
+                        }
+                        String id = optNode.path("id").asString("opt" + idx).trim();
+                        String impact = optNode.path("impact").asString("").trim();
+                        boolean recommended = optNode.path("recommended").asBoolean(false);
+                        options.add(new UserInteractionService.InteractionOption(id, label, impact, recommended));
+                        idx++;
+                    }
+                }
+                if (options.isEmpty()) {
+                    options.add(new UserInteractionService.InteractionOption("proceed", "Seguir abordagem recomendada", "", true));
+                }
+                return new UserInteractionService.InteractionRequest(
+                        "clarification",
+                        "Esclarecimento do Orquestrador",
+                        context,
+                        question,
+                        options,
+                        reason,
+                        List.of(),
+                        null,
+                        timeoutSeconds
+                );
+            } catch (Exception ignored) {
+                // Try sanitized JSON or skip.
+            }
+        }
+        return null;
+    }
+
+    private String extractJsonStringField(String architectAnswer, String fieldName) {
+        if (architectAnswer == null || architectAnswer.isBlank()) {
+            return "";
+        }
+        String candidate = extractJsonObject(architectAnswer);
+        if (candidate == null) {
+            return "";
+        }
+        for (String attempt : List.of(candidate, fallbackParser.sanitizeLocalLlmJson(candidate))) {
+            try {
+                JsonNode root = objectMapper.readTree(attempt);
+                if (root != null && root.isObject()) {
+                    JsonNode val = root.path(fieldName);
+                    if (val.isMissingNode() || val.isNull()) {
+                        return "";
+                    }
+                    return val.isString() ? val.asString("").trim() : objectMapper.writeValueAsString(val);
+                }
+            } catch (Exception ignored) {
+                // Try sanitized JSON.
+            }
+        }
+        return "";
+    }
+
+    private String extractQuestionLine(String text) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        for (String line : text.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.toUpperCase().startsWith("QUESTION:")) {
+                return trimmed.substring("QUESTION:".length()).trim();
+            }
+        }
+        return "";
+    }
+
+    private void recordUserDecision(
+            GoalState goal,
+            Path workspaceRoot,
+            String stage,
+            String question,
+            UserInteractionService.InteractionResponse response
+    ) {
+        UserDecision decision = UserDecision.builder()
+                .id(response.interactionId())
+                .stage(stage)
+                .question(question)
+                .selectedOptionId(response.selectedOptionId())
+                .selectedLabel(response.selectedLabel())
+                .customResponse(response.customText())
+                .timedOut(response.timedOut())
+                .decidedAt(Instant.now())
+                .build();
+        if (goal.getUserDecisions() == null) {
+            goal.setUserDecisions(new ArrayList<>());
+        }
+        goal.getUserDecisions().add(decision);
+        writeDecisionsLog(workspaceRoot, decision);
+    }
+
+    private String formatDecisionText(UserInteractionService.InteractionResponse answer) {
+        StringBuilder sb = new StringBuilder();
+        if (answer.selectedLabel() != null && !answer.selectedLabel().isBlank()) {
+            sb.append("Opção: ").append(answer.selectedLabel());
+            if (answer.timedOut()) {
+                sb.append(" (aplicada automaticamente por timeout)");
+            }
+        }
+        if (answer.customText() != null && !answer.customText().isBlank()) {
+            if (!sb.isEmpty()) {
+                sb.append("\n");
+            }
+            sb.append("Instrução personalizada: ").append(answer.customText().trim());
+        }
+        return sb.toString().trim();
+    }
+
+    private String formatUserDecisionsSummary(GoalState goal) {
+        if (goal.getUserDecisions() == null || goal.getUserDecisions().isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (UserDecision d : goal.getUserDecisions()) {
+            sb.append("- [").append(d.getStage()).append("] ")
+                    .append(d.getSelectedLabel() == null ? "" : d.getSelectedLabel());
+            if (d.isTimedOut()) {
+                sb.append(" (auto-timeout)");
+            }
+            if (d.getCustomResponse() != null && !d.getCustomResponse().isBlank()) {
+                sb.append(" — ").append(d.getCustomResponse());
+            }
+            sb.append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    private void writeDecisionsLog(Path workspaceRoot, UserDecision d) {
+        try {
+            Path dir = workspaceRoot.resolve(".devbuddy");
+            Files.createDirectories(dir);
+            Path logFile = dir.resolve("decisions.md");
+            String line = "- [" + d.getDecidedAt() + "] (" + d.getStage()
+                    + (d.isTimedOut() ? ", auto-timeout" : ", usuário") + ") "
+                    + (d.getQuestion() == null ? "" : d.getQuestion())
+                    + " → **" + (d.getSelectedLabel() == null ? d.getSelectedOptionId() : d.getSelectedLabel()) + "**"
+                    + (d.getCustomResponse() != null && !d.getCustomResponse().isBlank() ? " | " + d.getCustomResponse() : "")
+                    + "\n";
+            if (!Files.exists(logFile)) {
+                Files.writeString(logFile, "# DevBuddy User Decisions\n\n" + line, StandardCharsets.UTF_8);
+            } else {
+                Files.writeString(logFile, Files.readString(logFile, StandardCharsets.UTF_8) + line, StandardCharsets.UTF_8);
+            }
+        } catch (IOException ignored) {
+            // Non-critical decision log.
         }
     }
 }

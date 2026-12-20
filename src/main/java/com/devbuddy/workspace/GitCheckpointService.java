@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit;
 public class GitCheckpointService {
 
     private static final int GIT_TIMEOUT_SECONDS = 30;
-    private static final int MAX_DIFF_CHARS = 6000;
+    private static final int MAX_DIFF_CHARS = 12000;
     private static final String DEFAULT_GITIGNORE = """
             target/
             build/

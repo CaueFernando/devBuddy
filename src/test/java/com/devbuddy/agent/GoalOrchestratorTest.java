@@ -867,6 +867,683 @@ class GoalOrchestratorTest {
                 .contains("goal_replanned");
     }
 
+    @Test
+    void finalReviewReceivesConsolidatedGitDiffFromGoalBaseline(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("diff-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setAutoGitCheckpoints(true);
+        props.getGoal().setAutoApproveInGoalMode(true);
+
+        String architectJson = """
+                ```json
+                {
+                  "milestones": [
+                    {
+                      "title": "Criar hello",
+                      "objective": "Criar hello.txt",
+                      "acceptanceCriteria": "hello.txt existe",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                ```
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(architectJson),                                                           // 0: architect
+                toolResponse("w1", "write_file", "{\"path\":\"hello.txt\",\"content\":\"conteudo-diff-teste\"}"), // 1: worker
+                toolResponse("w2", "run_command", "{\"command\":\"echo ok\"}"),                        // 2: worker verify
+                textResponse("Marco concluído com hello.txt."),                                        // 3: worker done
+                textResponse("VERDICT: APPROVED\nDiff conferido.")                                     // 4: reviewer-final
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        WorkspaceGuard guard = new WorkspaceGuard();
+        UnifiedDiffGenerator diffGen = new UnifiedDiffGenerator();
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(
+                new WriteFileTool(guard, diffGen),
+                new RunCommandTool(props)
+        ));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props
+        );
+
+        AgentSession session = new AgentSession("diff1", "Diff Baseline", workspace.toString());
+        session.setPlannerModel("qwen3.5:35b");
+        session.setModel("qwen3-coder:30b");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Criar hello.txt");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getGoalState().getBaselineCommitHash()).isNotBlank();
+        String finalReviewPrompt = stubLlm.capturedRequests.get(4).getMessages().get(1).getContent();
+        assertThat(finalReviewPrompt)
+                .contains("hello.txt")
+                .contains("conteudo-diff-teste")
+                .doesNotContain("(sem alterações pendentes)");
+    }
+
+    @Test
+    void finalReviewRevalidatesAfterPolishWhenMaxReviewRoundsIsTwo(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("revalidate-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setMaxReviewRounds(2);
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+
+        String architectJson = """
+                ```json
+                {
+                  "milestones": [
+                    {
+                      "title": "Marco único",
+                      "objective": "Implementar feature",
+                      "acceptanceCriteria": "ok",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                ```
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(architectJson),                                    // 0: architect
+                textResponse("Marco 1 pronto."),                                // 1: worker-m1
+                textResponse("VERDICT: CHANGES_REQUESTED\n- Ajustar detalhe."), // 2: reviewer-final
+                textResponse("Ajuste aplicado."),                               // 3: polish-final
+                textResponse("VERDICT: APPROVED\nRevalidado com sucesso.")      // 4: reviewer-final-r2
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(new RunCommandTool(props)));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props
+        );
+
+        AgentSession session = new AgentSession("rev2", "Final Revalidate", workspace.toString());
+        session.setPlannerModel("planner-model");
+        session.setModel("coder-model");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Teste revalidação final");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getOrchestratorInferences()).isEqualTo(3); // architect + reviewer-final + reviewer-final-r2
+        assertThat(session.getCoderInferences()).isEqualTo(2); // worker-m1 + polish-final
+        assertThat(session.getReviewerInferences()).isEqualTo(0);
+        assertThat(eventBus.getHistory("rev2"))
+                .filteredOn(ev -> "assistant_done".equals(ev.getType()))
+                .extracting(AgentEvent::getAgentName)
+                .contains("reviewer-final", "polish-final", "reviewer-final-r2");
+    }
+
+    @Test
+    void orchestratorRescuesFailedMilestoneEvenInReviewOnlyAtEndMode(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("end-rescue-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setMaxAttemptsPerMilestone(2);
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+        props.getAgent().setMaxConsecutiveErrors(1);
+
+        String architectJson = """
+                ```json
+                {
+                  "milestones": [
+                    {
+                      "title": "Marco com falha inicial",
+                      "objective": "Ler arquivo",
+                      "acceptanceCriteria": "Funcionar sem erro",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                ```
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(architectJson),                                         // 0: architect
+                toolResponse("f1", "read_file", "{\"path\":\"missing.txt\"}"),       // 1: fail 1
+                toolResponse("f2", "read_file", "{\"path\":\"missing.txt\"}"),       // 2: fail 2 -> circuit breaker
+                textResponse("Diagnóstico: arquivo missing.txt não existe ainda."),  // 3: orchestrator-rescue-m1
+                textResponse("Marco concluído após resgate."),                       // 4: worker retry
+                textResponse("VERDICT: APPROVED\nTudo certo.")                       // 5: reviewer-final
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        WorkspaceGuard guard = new WorkspaceGuard();
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(
+                new ReadFileTool(guard, props),
+                new RunCommandTool(props)
+        ));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props
+        );
+
+        AgentSession session = new AgentSession("endres1", "End Rescue Test", workspace.toString());
+        session.setModel("coder-model");
+        session.setPlannerModel("planner-model");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Teste resgate no modo só início e fim");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getOrchestratorInferences()).isEqualTo(3); // architect + orchestrator-rescue-m1 + reviewer-final
+        assertThat(session.getReviewerInferences()).isEqualTo(0);
+        assertThat(stubLlm.capturedRequests.get(3).getModel()).isEqualTo("planner-model");
+        String retryUserPrompt = stubLlm.capturedRequests.get(4).getMessages().get(1).getContent();
+        assertThat(retryUserPrompt).contains("ORIENTAÇÃO DO QA / TECH LEAD").contains("missing.txt");
+        assertThat(eventBus.getHistory("endres1"))
+                .filteredOn(ev -> "assistant_done".equals(ev.getType()))
+                .extracting(AgentEvent::getAgentName)
+                .contains("orchestrator-rescue-m1");
+    }
+
+    @Test
+    void architectClarificationTimeoutUsesRecommendedOptionAndProceedsToPlan(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("clarify-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+        props.getGoal().setEnablePrePlanClarification(true);
+        props.getGoal().setUserInteractionTimeoutSeconds(1);
+
+        String clarificationJson = """
+                {
+                  "needsClarification": true,
+                  "context": "Não foi especificada a interface.",
+                  "question": "Qual interface prefere?",
+                  "recommendationReason": "Web é mais visual.",
+                  "options": [
+                    { "id": "web", "label": "Interface Web moderna", "impact": "Mais interativa", "recommended": true },
+                    { "id": "cli", "label": "Apenas CLI", "impact": "Mais simples", "recommended": false }
+                  ]
+                }
+                """;
+        String planJson = """
+                {
+                  "uiSpec": "Tema escuro moderno centralizado",
+                  "milestones": [
+                    {
+                      "title": "Criar app web",
+                      "objective": "Implementar UI web",
+                      "acceptanceCriteria": "Funciona",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(clarificationJson),    // 0: architect asks clarification
+                textResponse(planJson),             // 1: architect creates plan with decision
+                textResponse("App web criado."),    // 2: worker-m1
+                textResponse("VERDICT: APPROVED")   // 3: reviewer-final
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        UserInteractionService interactionService = new UserInteractionService(eventBus);
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(new RunCommandTool(props)));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props,
+                new com.devbuddy.workspace.BackgroundProcessManager(), interactionService
+        );
+
+        AgentSession session = new AgentSession("clar1", "Clarify Test", workspace.toString());
+        session.setPlannerModel("planner-model");
+        session.setModel("coder-model");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Crie um app de tarefas");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getGoalState().getUiSpec()).isEqualTo("Tema escuro moderno centralizado");
+        assertThat(session.getGoalState().getUserDecisions()).hasSize(1);
+        UserDecision decision = session.getGoalState().getUserDecisions().getFirst();
+        assertThat(decision.getStage()).isEqualTo("clarification");
+        assertThat(decision.isTimedOut()).isTrue();
+        assertThat(decision.getSelectedOptionId()).isEqualTo("web");
+        assertThat(stubLlm.capturedRequests.get(1).getMessages().get(1).getContent())
+                .contains("Interface Web moderna");
+        assertThat(stubLlm.capturedRequests.get(2).getMessages().get(1).getContent())
+                .contains("Tema escuro moderno centralizado")
+                .contains("Interface Web moderna");
+        assertThat(Files.exists(workspace.resolve(".devbuddy/decisions.md"))).isTrue();
+    }
+
+    @Test
+    void designerUxProposesVisualImprovementsAndOrchestratorReplansWhenAccepted(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("design-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setMaxFinalReplanCycles(2);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+        props.getGoal().setEnableDesignerReview(true);
+        props.getGoal().setUserInteractionTimeoutSeconds(15);
+
+        String fakeShot = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        com.devbuddy.tool.AgentTool fakeInspect = new com.devbuddy.tool.AgentTool() {
+            @Override public String getName() { return "inspect_web_page"; }
+            @Override public String getDescription() { return "fake"; }
+            @Override public java.util.Map<String, Object> getParametersSchema() { return java.util.Map.of("type", "object"); }
+            @Override public boolean isReadOnly() { return true; }
+            @Override public com.devbuddy.tool.ToolResult execute(tools.jackson.databind.JsonNode arguments, com.devbuddy.tool.ToolContext context) {
+                return com.devbuddy.tool.ToolResult.okWithImages("layout ok", List.of(fakeShot));
+            }
+        };
+
+        String architectJson = """
+                ```json
+                {
+                  "milestones": [
+                    {
+                      "title": "UI v1",
+                      "objective": "Criar e inspecionar UI",
+                      "acceptanceCriteria": "ok",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                ```
+                """;
+        String designerJson = """
+                VERDICT: IMPROVEMENTS_PROPOSED
+                - Aumentar contraste do botão principal.
+                - Melhorar espaçamento entre cards.
+                QUESTION: Deseja aplicar essas melhorias visuais?
+                """;
+        String visualPlanJson = """
+                ```json
+                {
+                  "replanReason": "Melhorias visuais aprovadas pelo usuário",
+                  "newMilestones": [
+                    {
+                      "title": "Polimento visual UX",
+                      "objective": "Ajustar contraste e espaçamento",
+                      "acceptanceCriteria": "Visual aprimorado",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                ```
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(architectJson),            // 0: architect
+                toolResponse("i1", "inspect_web_page", "{}"), // 1: worker-m1 captures screenshot
+                textResponse("UI v1 concluída."),       // 2: worker-m1 done
+                textResponse("VERDICT: APPROVED"),      // 3: reviewer-final approves technical
+                textResponse(designerJson),             // 4: designer-ux (gemma4:26b)
+                textResponse(visualPlanJson),           // 5: architect-visual (Orq)
+                textResponse("Polimento UX aplicado."), // 6: worker-m2
+                textResponse("VERDICT: APPROVED")       // 7: reviewer-final round 2
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        UserInteractionService interactionService = new UserInteractionService(eventBus);
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(fakeInspect));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props,
+                new com.devbuddy.workspace.BackgroundProcessManager(), interactionService
+        );
+
+        AgentSession session = new AgentSession("des1", "Design Flow", workspace.toString());
+        session.setPlannerModel("devbuddy-orchestrator-128k:latest");
+        session.setReviewerModel("gemma4:26b");
+        session.setModel("devbuddy-coder-128k:latest");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        java.util.concurrent.CompletableFuture<Void> runFuture = java.util.concurrent.CompletableFuture.runAsync(() ->
+                goalOrchestrator.runGoal(session, "Crie o app web"));
+
+        String interactionId = null;
+        for (int i = 0; i < 80; i++) {
+            for (AgentEvent ev : eventBus.getHistory("des1")) {
+                if ("interaction_required".equals(ev.getType()) && ev.getData() != null) {
+                    interactionId = String.valueOf(ev.getData().get("interactionId"));
+                    break;
+                }
+            }
+            if (interactionId != null) break;
+            Thread.sleep(25);
+        }
+        assertThat(interactionId).isNotNull();
+        assertThat(interactionService.resolve("des1", interactionId, "apply", "")).isTrue();
+        runFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getGoalState().isVisualReviewCompleted()).isTrue();
+        assertThat(session.getGoalState().getMilestones())
+                .extracting(Milestone::getTitle)
+                .containsExactly("UI v1", "Polimento visual UX");
+        assertThat(stubLlm.capturedRequests.get(4).getModel()).isEqualTo("gemma4:26b");
+        assertThat(stubLlm.capturedRequests.get(5).getModel()).isEqualTo("devbuddy-orchestrator-128k:latest");
+        assertThat(session.getReviewerInferences()).isEqualTo(1);
+    }
+
+    @Test
+    void designerUxNonVisionModelFallbackNotifiesUser(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("novis-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+        props.getGoal().setEnableDesignerReview(true);
+        props.getGoal().setUserInteractionTimeoutSeconds(1);
+
+        String fakeShot = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        com.devbuddy.tool.AgentTool fakeInspect = new com.devbuddy.tool.AgentTool() {
+            @Override public String getName() { return "inspect_web_page"; }
+            @Override public String getDescription() { return "fake"; }
+            @Override public java.util.Map<String, Object> getParametersSchema() { return java.util.Map.of("type", "object"); }
+            @Override public boolean isReadOnly() { return true; }
+            @Override public com.devbuddy.tool.ToolResult execute(tools.jackson.databind.JsonNode arguments, com.devbuddy.tool.ToolContext context) {
+                return com.devbuddy.tool.ToolResult.okWithImages("layout ok", List.of(fakeShot));
+            }
+        };
+
+        LlmResponse strippedDesignerResp = LlmResponse.builder()
+                .content("VERDICT: VISUAL_CRITICAL\nNão consigo enxergar imagens.")
+                .imagesStripped(true)
+                .usage(TokenUsage.builder().promptTokens(20).completionTokens(10).totalTokens(30).build())
+                .build();
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse("{\"milestones\":[{\"title\":\"UI\",\"objective\":\"Criar UI\",\"acceptanceCriteria\":\"ok\",\"verificationCommand\":\"echo ok\"}]}"),
+                toolResponse("i1", "inspect_web_page", "{}"),
+                textResponse("UI pronta."),
+                textResponse("VERDICT: APPROVED"),
+                strippedDesignerResp
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        UserInteractionService interactionService = new UserInteractionService(eventBus);
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(fakeInspect));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props,
+                new com.devbuddy.workspace.BackgroundProcessManager(), interactionService
+        );
+
+        AgentSession session = new AgentSession("novis1", "No Vision", workspace.toString());
+        session.setPlannerModel("planner-model");
+        session.setReviewerModel("text-only-model");
+        session.setModel("coder-model");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Crie UI");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getGoalState().getUserDecisions()).hasSize(1);
+        assertThat(session.getGoalState().getUserDecisions().getFirst().getSelectedOptionId()).isEqualTo("approve");
+        assertThat(eventBus.getHistory("novis1"))
+                .filteredOn(ev -> "interaction_required".equals(ev.getType()))
+                .singleElement()
+                .satisfies(ev -> assertThat(String.valueOf(ev.getData().get("context")))
+                        .contains("não suporta imagens"));
+    }
+
+    @Test
+    void existingProjectSignalsSurgicalMaintenanceModeToArchitect(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("existing-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace.resolve("src/main/resources/static"));
+        Files.createDirectories(skillsDir);
+        Files.writeString(workspace.resolve("pom.xml"), "<project/>");
+        Files.writeString(workspace.resolve("src/main/resources/static/index.html"), "<html></html>");
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse("{\"milestones\":[{\"title\":\"Adicionar botão\",\"objective\":\"Editar index.html\",\"acceptanceCriteria\":\"ok\",\"verificationCommand\":\"echo ok\"}]}"),
+                textResponse("Botão adicionado."),
+                textResponse("VERDICT: APPROVED")
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(new RunCommandTool(props)));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props
+        );
+
+        AgentSession session = new AgentSession("maint1", "Maintenance", workspace.toString());
+        session.setPlannerModel("qwen3.5:35b");
+        session.setModel("qwen3-coder:30b");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Adicione o botão de upload no index.html");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        String architectUserPrompt = stubLlm.capturedRequests.get(0).getMessages().get(1).getContent();
+        assertThat(architectUserPrompt)
+                .contains("PROJETO EXISTENTE")
+                .contains("1 a 3 marcos cirúrgicos");
+    }
+
+    @Test
+    void extractsAndInjectsArchitectureContractIntoWorkerAndFinalReviewer(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("contract-proj");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setMaxReviewRounds(1);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setAutoApproveInGoalMode(true);
+
+        String architectJson = """
+                {
+                  "architectureContract": "Arquivos: index.html, controller.html | WS: /ws/controller | REST: GET /api/pairing",
+                  "milestones": [
+                    {
+                      "title": "Implementar base",
+                      "objective": "Criar rotas do contrato",
+                      "acceptanceCriteria": "ok",
+                      "verificationCommand": "echo ok"
+                    }
+                  ]
+                }
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(architectJson),
+                textResponse("Base implementada."),
+                textResponse("VERDICT: APPROVED")
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+
+        ToolRegistry registry = new ToolRegistry(List.of(new RunCommandTool(props)));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props
+        );
+
+        AgentSession session = new AgentSession("ctr1", "Contract Test", workspace.toString());
+        session.setPlannerModel("qwen3.5:35b");
+        session.setModel("qwen3-coder:30b");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+
+        goalOrchestrator.runGoal(session, "Crie emulador TV com controle QR Code");
+
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(session.getGoalState().getArchitectureContract())
+                .contains("/ws/controller")
+                .contains("/api/pairing");
+        assertThat(stubLlm.capturedRequests.get(1).getMessages().get(1).getContent())
+                .contains("CONTRATO ARQUITETURAL")
+                .contains("/ws/controller");
+        assertThat(stubLlm.capturedRequests.get(2).getMessages().get(1).getContent())
+                .contains("CONTRATO ARQUITETURAL FIXO")
+                .contains("/api/pairing");
+    }
+
     private LlmResponse toolResponse(String id, String name, String argsJson) {
         return LlmResponse.builder()
                 .toolCalls(List.of(ToolCall.builder()

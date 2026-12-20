@@ -7,6 +7,7 @@ import com.devbuddy.tool.ToolResult;
 import com.devbuddy.workspace.BackgroundProcessManager;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 
@@ -19,9 +20,11 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Executes a shell command inside the workspace root with timeout, cancellation cleanup,
@@ -31,17 +34,85 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Component
 public class RunCommandTool implements AgentTool {
 
+    private static final Pattern KILL_VERB_PATTERN = Pattern.compile(
+            "(?i)\\b(stop-process|taskkill|kill-process|tskill|kill|fuser\\s+-k|kill-port)\\b"
+    );
+    private static final Pattern MASS_KILL_JAVA_PATTERN = Pattern.compile(
+            "(?is)("
+                    + "stop-process[^\\r\\n;|]*-name\\s+[\"']?javaw?(?:\\.exe|\\*)?[\"']?(?:\\s|$|[;|])"
+                    + "|get-process\\s+(?:-name\\s+)?[\"']?javaw?(?:\\.exe|\\*)?[\"']?[^\\r\\n]*\\|\\s*stop-process"
+                    + "|taskkill[^\\r\\n]*/im\\s+[\"']?javaw?(?:\\.exe|\\*)?[\"']?(?:\\s|$|[;|])"
+                    + "|\\b(pkill|killall)\\b[^\\r\\n]*\\bjavaw?(?:\\.exe)?\\b"
+                    + "|wmic\\s+process\\s+where[^\\r\\n]*java[^\\r\\n]*\\bdelete\\b"
+                    + ")"
+    );
+
     private final DevBuddyProperties properties;
     private final BackgroundProcessManager backgroundProcessManager;
+    private final int protectedPort;
 
     public RunCommandTool(DevBuddyProperties properties) {
-        this(properties, new BackgroundProcessManager());
+        this(properties, new BackgroundProcessManager(), 8080);
+    }
+
+    public RunCommandTool(DevBuddyProperties properties, BackgroundProcessManager backgroundProcessManager) {
+        this(properties, backgroundProcessManager, 8080);
     }
 
     @Autowired
-    public RunCommandTool(DevBuddyProperties properties, BackgroundProcessManager backgroundProcessManager) {
+    public RunCommandTool(
+            DevBuddyProperties properties,
+            BackgroundProcessManager backgroundProcessManager,
+            @Value("${server.port:8080}") int serverPort
+    ) {
         this.properties = properties;
         this.backgroundProcessManager = backgroundProcessManager;
+        this.protectedPort = serverPort > 0 ? serverPort : 8080;
+    }
+
+    static Optional<String> detectProtectedProcessKillViolation(String command, int protectedPort, long selfPid) {
+        if (command == null || command.isBlank()) {
+            return Optional.empty();
+        }
+        String lower = command.toLowerCase(Locale.ROOT);
+        int port = protectedPort > 0 ? protectedPort : 8080;
+        int suggestedPort = port + 1;
+
+        if (MASS_KILL_JAVA_PATTERN.matcher(command).find()) {
+            return Optional.of("BLOQUEADO: comandos que encerram processos Java em massa (ex.: Stop-Process -Name java / taskkill /IM java.exe / pkill java) "
+                    + "matam o próprio DevBuddy (porta " + port + "). Use `manage_background_process` (action='stop') para encerrar apenas processos iniciados pela sessão "
+                    + "ou inicie sua aplicação em outra porta (ex.: " + suggestedPort + ", 3001).");
+        }
+
+        boolean hasKillVerb = KILL_VERB_PATTERN.matcher(lower).find();
+        if (!hasKillVerb) {
+            return Optional.empty();
+        }
+
+        if (selfPid > 0) {
+            Pattern selfPidPattern = Pattern.compile("(?<!\\d)" + selfPid + "(?!\\d)");
+            if (selfPidPattern.matcher(command).find()) {
+                return Optional.of("BLOQUEADO: este comando tenta encerrar o PID " + selfPid + ", que pertence ao próprio DevBuddy (porta " + port + "). "
+                        + "A porta e o processo do DevBuddy JAMAIS podem ser encerrados. Use `manage_background_process` (action='stop') e suba sua aplicação em outra porta (ex.: " + suggestedPort + ", 3001).");
+            }
+        }
+
+        Pattern portRefPattern = Pattern.compile(
+                "(?i)("
+                        + "localport\\s*(?::|=|\\s)\\s*" + port + "\\b"
+                        + "|:" + port + "\\b"
+                        + "|\\bport\\s+" + port + "\\b"
+                        + "|\\b" + port + "/tcp\\b"
+                        + "|kill-port\\s+" + port + "\\b"
+                        + "|findstr[^\\r\\n]*\\b" + port + "\\b"
+                        + ")"
+        );
+        if (portRefPattern.matcher(command).find()) {
+            return Optional.of("BLOQUEADO: a porta " + port + " pertence ao próprio DevBuddy e JAMAIS pode ser fechada ou encerrada. "
+                    + "Use `manage_background_process` (action='stop') para encerrar apenas o seu servidor e inicie sua aplicação em outra porta livre (ex.: --server.port=" + suggestedPort + " ou 3001).");
+        }
+
+        return Optional.empty();
     }
 
     @Override
@@ -94,6 +165,12 @@ public class RunCommandTool implements AgentTool {
         String command = arguments.path("command").asString("");
         if (command.isBlank()) {
             return ToolResult.error("Parâmetro obrigatório 'command' não informado.");
+        }
+
+        Optional<String> protectedViolation = detectProtectedProcessKillViolation(
+                command, protectedPort, ProcessHandle.current().pid());
+        if (protectedViolation.isPresent()) {
+            return ToolResult.error(protectedViolation.get());
         }
 
         Path workDir = context.getWorkspaceRoot().toAbsolutePath().normalize();

@@ -36,11 +36,18 @@ O **DevBuddy** é um orquestrador de desenvolvimento assistido por IA **100% loc
 
 ## Configuração Recomendada no Ollama (RTX 3090 — 24 GB VRAM)
 
-Dupla configurada por padrão via API OpenAI-compatível do **Ollama** (`http://localhost:11434/v1`):
+Trio configurado por padrão via API OpenAI-compatível do **Ollama** (`http://localhost:11434/v1`):
 
-- **Orquestrador (Arquiteto / Revisor):** `devbuddy-orchestrator:latest` (`num_ctx 16384`).
-- **Dev (Worker):** `devbuddy-coder:latest` (`num_ctx 32768`, alinhado com `devbuddy.llm.context-window-tokens` no `application.yml`).
-- **Dica de VRAM/Performance no Windows:** ative as variáveis `OLLAMA_FLASH_ATTENTION=1` e `OLLAMA_KV_CACHE_TYPE=q8_0`.
+- **Orquestrador (Arquiteto / Revisão Final / Resgate / Replanejamento Visual):** `qwen3.5:35b` (`num_ctx 131072`).
+- **Dev (Worker):** `qwen3-coder:30b` (`num_ctx 131072`, alinhado com `devbuddy.llm.context-window-tokens` no `application.yml`).
+- **Design (Designer/UX multimodal):** `gemma4:26b` — acionado condicionalmente só no final quando existem screenshots (`inspect_web_page`), sem poluir o KV Cache durante o build. Se o modelo escolhido não suportar visão, o sistema avisa e mantém a validação visual com o usuário.
+- **Human-in-the-Loop com timeout (padrão `30s`, customizável em ⚙):** o Orquestrador (clarificação pré-plano), bloqueios após esgotar tentativas e o Designer/UX (avaliação visual) mostram cards interativos com opções, recomendação e screenshots; o timer pausa ao digitar e, se expirar, aplica automaticamente a opção recomendada.
+- **Blindagem de porta/PID:** `run_command` bloqueia comandos que tentem encerrar a porta configurada do DevBuddy (`server.port`), seu próprio PID ou processos Java em massa (`Stop-Process -Name java`, `taskkill /IM java.exe`, `pkill java`).
+- **Variáveis de ambiente no Windows (User):**
+  - `OLLAMA_FLASH_ATTENTION=1`
+  - `OLLAMA_KV_CACHE_TYPE=q4_0`
+  - `OLLAMA_MAX_LOADED_MODELS=1`
+  - `OLLAMA_CONTEXT_LENGTH=131072`
 - **Abertura automática do navegador:** controlada por `devbuddy.browser.auto-open: true` (abre `http://localhost:8080` automaticamente ao iniciar o JAR; nunca abre durante `mvn test`).
 
 ---
