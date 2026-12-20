@@ -40,5 +40,18 @@ class SkillServiceTest {
 
         String emuBlock = service.buildRelevantSkillsBlock(workspaceDir, "Crie uma plataforma de emulador de SNES");
         assertThat(emuBlock).contains("Web UI Skill");
+
+        String explicitBlock = service.buildRelevantSkillsBlock(
+                workspaceDir, "Qualquer prompt", java.util.List.of("rust-cli"));
+        assertThat(explicitBlock)
+                .contains("Rust CLI Skill")
+                .doesNotContain("Java 25 Skill")
+                .doesNotContain("Web UI Skill");
+
+        assertThat(service.buildRelevantSkillsBlock(workspaceDir, "Java Spring Boot", java.util.List.of()))
+                .isEmpty();
+
+        Files.writeString(workspaceDir.resolve("pom.xml"), "<project/>", StandardCharsets.UTF_8);
+        assertThat(service.detectAutoSkillIds(workspaceDir)).containsExactly("java-springboot-25");
     }
 }

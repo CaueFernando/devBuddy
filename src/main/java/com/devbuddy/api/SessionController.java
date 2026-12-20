@@ -9,9 +9,11 @@ import com.devbuddy.agent.GoalState;
 import com.devbuddy.agent.PlanStep;
 import com.devbuddy.agent.SessionManager;
 import com.devbuddy.config.DevBuddyProperties;
+import com.devbuddy.skills.SkillService;
 import com.devbuddy.workspace.GitCheckpointService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -35,7 +37,6 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/api/sessions")
-@RequiredArgsConstructor
 public class SessionController {
 
     private final SessionManager sessionManager;
@@ -43,6 +44,34 @@ public class SessionController {
     private final ApprovalService approvalService;
     private final DevBuddyProperties properties;
     private final GitCheckpointService gitCheckpointService;
+    private final SkillService skillService;
+
+    public SessionController(
+            SessionManager sessionManager,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            DevBuddyProperties properties,
+            GitCheckpointService gitCheckpointService
+    ) {
+        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, null);
+    }
+
+    @Autowired
+    public SessionController(
+            SessionManager sessionManager,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            DevBuddyProperties properties,
+            GitCheckpointService gitCheckpointService,
+            SkillService skillService
+    ) {
+        this.sessionManager = sessionManager;
+        this.eventBusService = eventBusService;
+        this.approvalService = approvalService;
+        this.properties = properties;
+        this.gitCheckpointService = gitCheckpointService;
+        this.skillService = skillService;
+    }
 
     @GetMapping
     public List<SessionSummary> listSessions() {
@@ -63,10 +92,16 @@ public class SessionController {
                 req.getAutoApproveWrites(),
                 req.getAutoApproveCommands()
         );
+        if (req.getReviewerModel() != null && !req.getReviewerModel().isBlank()) {
+            session.setReviewerModel(req.getReviewerModel().trim());
+        }
         if (req.getWebAccessEnabled() != null) {
             session.setWebAccessEnabled(req.getWebAccessEnabled());
-            sessionManager.saveSession(session);
         }
+        if (req.getEnabledSkills() != null) {
+            session.setEnabledSkills(new java.util.ArrayList<>(req.getEnabledSkills()));
+        }
+        sessionManager.saveSession(session);
         return toSummary(session);
     }
 
@@ -95,6 +130,9 @@ public class SessionController {
         if (request.getPlannerModel() != null) {
             session.setPlannerModel(request.getPlannerModel().trim());
         }
+        if (request.getReviewerModel() != null) {
+            session.setReviewerModel(request.getReviewerModel().trim());
+        }
         if (request.getWorkspacePath() != null && !request.getWorkspacePath().isBlank()) {
             session.setWorkspacePath(Path.of(request.getWorkspacePath().trim()).toAbsolutePath().normalize().toString());
         }
@@ -109,6 +147,11 @@ public class SessionController {
         }
         if (request.getWebAccessEnabled() != null) {
             session.setWebAccessEnabled(request.getWebAccessEnabled());
+        }
+        if (Boolean.TRUE.equals(request.getResetSkillsAuto())) {
+            session.setEnabledSkills(null);
+        } else if (request.getEnabledSkills() != null) {
+            session.setEnabledSkills(new java.util.ArrayList<>(request.getEnabledSkills()));
         }
         session.setUpdatedAt(Instant.now());
         sessionManager.saveSession(session);
@@ -189,14 +232,25 @@ public class SessionController {
 
     private SessionSummary toSummary(AgentSession session) {
         String gitRemoteUrl = null;
+        List<String> autoSkillIds = List.of();
         if (session.getWorkspacePath() != null && !session.getWorkspacePath().isBlank()) {
+            Path workspacePath = Path.of(session.getWorkspacePath());
             try {
-                gitRemoteUrl = gitCheckpointService.getOriginWebUrl(Path.of(session.getWorkspacePath())).orElse(null);
+                gitRemoteUrl = gitCheckpointService.getOriginWebUrl(workspacePath).orElse(null);
             } catch (Exception ignored) {
                 // Non-critical metadata lookup.
             }
+            if (skillService != null) {
+                try {
+                    autoSkillIds = skillService.detectAutoSkillIds(workspacePath);
+                } catch (Exception ignored) {
+                    // Non-critical metadata lookup.
+                }
+            }
         }
-        return toSummary(session, properties.getLlm().getContextWindowTokens(), gitRemoteUrl);
+        SessionSummary summary = toSummary(session, properties.getLlm().getContextWindowTokens(), gitRemoteUrl);
+        summary.setAutoSkillIds(autoSkillIds);
+        return summary;
     }
 
     static SessionSummary toSummary(AgentSession session, int contextWindowTokens, String gitRemoteUrl) {
@@ -207,15 +261,19 @@ public class SessionController {
         summary.setGitRemoteUrl(gitRemoteUrl);
         summary.setModel(session.getModel());
         summary.setPlannerModel(session.getPlannerModel());
+        summary.setReviewerModel(session.getReviewerModel());
         summary.setMode(session.getMode());
         summary.setAutoApproveWrites(session.isAutoApproveWrites());
         summary.setAutoApproveCommands(session.isAutoApproveCommands());
         summary.setWebAccessEnabled(session.isWebAccessEnabled());
+        summary.setEnabledSkills(session.getEnabledSkills() == null ? null : new java.util.ArrayList<>(session.getEnabledSkills()));
         summary.setLastPromptTokens(session.getLastPromptTokens());
         summary.setTotalTokensUsed(session.getTotalTokensUsed());
         summary.setOrchestratorInferences(session.getOrchestratorInferences());
+        summary.setReviewerInferences(session.getReviewerInferences());
         summary.setCoderInferences(session.getCoderInferences());
         summary.setOrchestratorTokens(session.getOrchestratorTokens());
+        summary.setReviewerTokens(session.getReviewerTokens());
         summary.setCoderTokens(session.getCoderTokens());
         summary.setContextWindowTokens(contextWindowTokens);
         summary.setStatus(session.getStatus().name());
@@ -231,10 +289,12 @@ public class SessionController {
         private String workspacePath;
         private String model;
         private String plannerModel;
+        private String reviewerModel;
         private AgentMode mode;
         private Boolean autoApproveWrites;
         private Boolean autoApproveCommands;
         private Boolean webAccessEnabled;
+        private List<String> enabledSkills;
     }
 
     @Data
@@ -243,10 +303,13 @@ public class SessionController {
         private String workspacePath;
         private String model;
         private String plannerModel;
+        private String reviewerModel;
         private AgentMode mode;
         private Boolean autoApproveWrites;
         private Boolean autoApproveCommands;
         private Boolean webAccessEnabled;
+        private List<String> enabledSkills;
+        private Boolean resetSkillsAuto;
     }
 
     @Data
@@ -269,15 +332,20 @@ public class SessionController {
         private String gitRemoteUrl;
         private String model;
         private String plannerModel;
+        private String reviewerModel;
         private AgentMode mode;
         private boolean autoApproveWrites;
         private boolean autoApproveCommands;
         private boolean webAccessEnabled;
+        private List<String> enabledSkills;
+        private List<String> autoSkillIds;
         private int lastPromptTokens;
         private long totalTokensUsed;
         private int orchestratorInferences;
+        private int reviewerInferences;
         private int coderInferences;
         private long orchestratorTokens;
+        private long reviewerTokens;
         private long coderTokens;
         private int contextWindowTokens;
         private String status;

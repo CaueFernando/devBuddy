@@ -73,6 +73,7 @@ public class SystemController {
         payload.put("defaultModel", properties.getLlm().getDefaultModel());
         payload.put("workerModel", properties.getLlm().getWorkerModel());
         payload.put("plannerModel", properties.getLlm().getPlannerModel());
+        payload.put("reviewerModel", properties.getLlm().getReviewerModel());
         payload.put("plannerBaseUrl", properties.getLlm().getPlannerBaseUrl());
         payload.put("defaultWorkspace", properties.getWorkspace().getDefaultPath());
         payload.put("projectsRoot", settingsService.getEffectiveProjectsRoot());

@@ -29,16 +29,20 @@ public class PersistedSessionData {
     private String workspacePath;
     private String model;
     private String plannerModel;
+    private String reviewerModel;
     @Builder.Default
     private AgentMode mode = AgentMode.AUTONOMOUS_GOAL;
     private boolean autoApproveWrites;
     private boolean autoApproveCommands;
     private Boolean webAccessEnabled;
+    private List<String> enabledSkills;
     private int lastPromptTokens;
     private long totalTokensUsed;
     private Integer orchestratorInferences;
+    private Integer reviewerInferences;
     private Integer coderInferences;
     private Long orchestratorTokens;
+    private Long reviewerTokens;
     private Long coderTokens;
     private String status;
     private Instant createdAt;

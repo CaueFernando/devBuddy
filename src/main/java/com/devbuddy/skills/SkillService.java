@@ -68,47 +68,68 @@ public class SkillService {
      * Selects relevant local skills based on workspace contents and prompt keywords.
      */
     public String buildRelevantSkillsBlock(Path workspaceRoot, String promptText) {
+        return buildRelevantSkillsBlock(workspaceRoot, promptText, null);
+    }
+
+    /**
+     * Selects local skills either from an explicit session allowlist ({@code enabledSkillIds != null})
+     * or automatically from workspace contents and prompt keywords ({@code enabledSkillIds == null}).
+     */
+    public String buildRelevantSkillsBlock(Path workspaceRoot, String promptText, List<String> enabledSkillIds) {
         List<SkillInfo> allSkills = listSkills();
         if (allSkills.isEmpty()) {
             return "";
         }
 
-        String lowerPrompt = promptText == null ? "" : promptText.toLowerCase(Locale.ROOT);
-        boolean isJavaProject = hasFile(workspaceRoot, "pom.xml")
-                || hasFile(workspaceRoot, "build.gradle")
-                || hasFile(workspaceRoot, "build.gradle.kts")
-                || containsAny(lowerPrompt, "java", "spring", "springboot", "maven", "jdk", "lombok", "rest", "api");
-        boolean isWebUiTask = hasFile(workspaceRoot, "src/main/resources/static/index.html")
-                || hasFile(workspaceRoot, "index.html")
-                || containsAny(lowerPrompt,
-                        "web", "html", "css", "js", "javascript", "ui", "interface",
-                        "front", "frontend", "pagina", "página", "tela", "site", "app",
-                        "plataforma", "portal", "dashboard", "calculadora", "calculator",
-                        "emulador", "emulator", "snes", "nes", "jogo", "game", "player",
-                        "react", "vue", "vite", "tailwind", "bootstrap", "thymeleaf",
-                        "primefaces", "jsf", "visual", "estilo", "design", "layout", "cdn");
-
-        Set<String> selectedIds = new LinkedHashSet<>();
         List<SkillInfo> selected = new ArrayList<>();
-
-        for (SkillInfo skill : allSkills) {
-            String lowerId = skill.id().toLowerCase(Locale.ROOT);
-            boolean match = false;
-            if (lowerId.contains("java") || lowerId.contains("spring")) {
-                match = isJavaProject;
-            } else if (lowerId.contains("web") || lowerId.contains("ui")) {
-                match = isWebUiTask;
-            } else {
-                String[] tokens = lowerId.split("[-_\\s]+");
-                for (String token : tokens) {
-                    if (token.length() >= 3 && lowerPrompt.contains(token)) {
-                        match = true;
-                        break;
-                    }
+        if (enabledSkillIds != null) {
+            if (enabledSkillIds.isEmpty()) {
+                return "";
+            }
+            Set<String> allowed = new LinkedHashSet<>();
+            for (String id : enabledSkillIds) {
+                if (id != null && !id.isBlank()) {
+                    allowed.add(id.trim().toLowerCase(Locale.ROOT));
                 }
             }
-            if (match && selectedIds.add(skill.id())) {
-                selected.add(skill);
+            for (SkillInfo skill : allSkills) {
+                if (allowed.contains(skill.id().toLowerCase(Locale.ROOT))) {
+                    selected.add(skill);
+                }
+            }
+        } else {
+            String lowerPrompt = promptText == null ? "" : promptText.toLowerCase(Locale.ROOT);
+            boolean isJavaProject = hasJavaWorkspace(workspaceRoot)
+                    || containsAny(lowerPrompt, "java", "spring", "springboot", "maven", "jdk", "lombok", "rest", "api");
+            boolean isWebUiTask = hasWebWorkspace(workspaceRoot)
+                    || containsAny(lowerPrompt,
+                            "web", "html", "css", "js", "javascript", "ui", "interface",
+                            "front", "frontend", "pagina", "página", "tela", "site", "app",
+                            "plataforma", "portal", "dashboard", "calculadora", "calculator",
+                            "emulador", "emulator", "snes", "nes", "jogo", "game", "player",
+                            "react", "vue", "vite", "tailwind", "bootstrap", "thymeleaf",
+                            "primefaces", "jsf", "visual", "estilo", "design", "layout", "cdn");
+
+            Set<String> selectedIds = new LinkedHashSet<>();
+            for (SkillInfo skill : allSkills) {
+                String lowerId = skill.id().toLowerCase(Locale.ROOT);
+                boolean match = false;
+                if (lowerId.contains("java") || lowerId.contains("spring")) {
+                    match = isJavaProject;
+                } else if (lowerId.contains("web") || lowerId.contains("ui")) {
+                    match = isWebUiTask;
+                } else {
+                    String[] tokens = lowerId.split("[-_\\s]+");
+                    for (String token : tokens) {
+                        if (token.length() >= 3 && lowerPrompt.contains(token)) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (match && selectedIds.add(skill.id())) {
+                    selected.add(skill);
+                }
             }
         }
 
@@ -130,6 +151,39 @@ public class SkillService {
             sb.append(section);
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * Returns the skill IDs automatically detected from the workspace structure alone.
+     */
+    public List<String> detectAutoSkillIds(Path workspaceRoot) {
+        List<SkillInfo> allSkills = listSkills();
+        if (allSkills.isEmpty()) {
+            return List.of();
+        }
+        boolean isJavaProject = hasJavaWorkspace(workspaceRoot);
+        boolean isWebUiProject = hasWebWorkspace(workspaceRoot);
+        List<String> matched = new ArrayList<>();
+        for (SkillInfo skill : allSkills) {
+            String lowerId = skill.id().toLowerCase(Locale.ROOT);
+            if ((lowerId.contains("java") || lowerId.contains("spring")) && isJavaProject) {
+                matched.add(skill.id());
+            } else if ((lowerId.contains("web") || lowerId.contains("ui")) && isWebUiProject) {
+                matched.add(skill.id());
+            }
+        }
+        return matched;
+    }
+
+    private boolean hasJavaWorkspace(Path workspaceRoot) {
+        return hasFile(workspaceRoot, "pom.xml")
+                || hasFile(workspaceRoot, "build.gradle")
+                || hasFile(workspaceRoot, "build.gradle.kts");
+    }
+
+    private boolean hasWebWorkspace(Path workspaceRoot) {
+        return hasFile(workspaceRoot, "src/main/resources/static/index.html")
+                || hasFile(workspaceRoot, "index.html");
     }
 
     private Path resolveSkillsDir() {

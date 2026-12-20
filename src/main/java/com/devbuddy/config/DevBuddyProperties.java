@@ -31,8 +31,10 @@ public class DevBuddyProperties {
         private String apiKey = "ollama";
         private String defaultModel = "";
         private String plannerModel = "";
+        private String reviewerModel = "";
         private String workerModel = "";
         private double temperature = 0.85;
+        private double reviewerTemperature = 0.2;
         private double topP = 0.95;
         private int maxOutputTokens = 4096;
         private int contextWindowTokens = 32768;
@@ -60,6 +62,7 @@ public class DevBuddyProperties {
         private int maxIterationsPerMilestone = 40;
         private int maxAttemptsPerMilestone = 2;
         private int maxReviewRounds = 1;
+        private int maxFinalReplanCycles = 2;
         private int orchestratorCheckInInterval = 0;
         private boolean reviewOnlyAtEnd = false;
         private boolean autoGitCheckpoints = true;
@@ -115,10 +118,14 @@ public class DevBuddyProperties {
     }
 
     /**
-     * Settings controlling automatic browser launch when the embedded web server starts.
+     * Settings controlling automatic browser launch and headless visual/DOM inspection.
      */
     @Data
     public static class Browser {
         private boolean autoOpen = true;
+        private String executablePath = "";
+        private int inspectionTimeoutSeconds = 20;
+        private int defaultViewportWidth = 1280;
+        private int defaultViewportHeight = 800;
     }
 }

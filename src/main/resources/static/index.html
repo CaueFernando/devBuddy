@@ -100,25 +100,34 @@
                     <span id="inferenceTotalBadge" class="plan-count">0</span>
                 </div>
                 <div class="inference-grid">
-                    <div class="inference-card role-orchestrator" title="Chamadas ao modelo Orquestrador (Arquiteto e Revisor)">
+                    <div class="inference-card role-orchestrator" title="Chamadas ao Orquestrador (Arquiteto e Revisão Final Global)">
                         <div class="inference-card-label">
                             <span class="inference-dot"></span>
-                            <span>Orquestrador</span>
+                            <span>Orq</span>
                         </div>
                         <div id="orchestratorInferenceCount" class="inference-card-value">0</div>
                         <div id="orchestratorInferenceMeta" class="inference-card-meta">0 tok</div>
                     </div>
+                    <div class="inference-card role-reviewer" title="Chamadas ao QA / Revisor Técnico (marcos e resgate)">
+                        <div class="inference-card-label">
+                            <span class="inference-dot"></span>
+                            <span>QA</span>
+                        </div>
+                        <div id="reviewerInferenceCount" class="inference-card-value">0</div>
+                        <div id="reviewerInferenceMeta" class="inference-card-meta">0 tok</div>
+                    </div>
                     <div class="inference-card role-coder" title="Chamadas ao modelo Coder (Workers e Polimento)">
                         <div class="inference-card-label">
                             <span class="inference-dot"></span>
-                            <span>Coder</span>
+                            <span>Dev</span>
                         </div>
                         <div id="coderInferenceCount" class="inference-card-value">0</div>
                         <div id="coderInferenceMeta" class="inference-card-meta">0 tok</div>
                     </div>
                 </div>
-                <div class="inference-ratio-bar" title="Proporção de inferências entre Orquestrador e Coder">
+                <div class="inference-ratio-bar" title="Proporção de inferências entre Orquestrador, QA e Dev">
                     <div id="orchestratorRatioBar" class="ratio-seg role-orchestrator" style="width: 0%"></div>
+                    <div id="reviewerRatioBar" class="ratio-seg role-reviewer" style="width: 0%"></div>
                     <div id="coderRatioBar" class="ratio-seg role-coder" style="width: 0%"></div>
                 </div>
                 <details id="inferenceHistoryDetails" class="inference-history-details">
@@ -129,12 +138,16 @@
                 </details>
             </div>
 
-            <div class="sidebar-section subagent-section">
+            <div class="sidebar-section skills-section">
                 <div class="section-header">
-                    <span>Subagentes</span>
+                    <span>Skills Ativas</span>
+                    <div class="plan-header-pills">
+                        <span id="skillsModeBadge" class="plan-count">auto</span>
+                        <button id="resetSkillsAutoBtn" type="button" class="sidebar-icon-btn hidden" title="Voltar para detecção automática de skills">↺</button>
+                    </div>
                 </div>
-                <div id="subagentList" class="subagent-list">
-                    <div class="empty-hint">Nenhum subagente ativo.</div>
+                <div id="skillsList" class="skills-list">
+                    <div class="empty-hint">Nenhuma skill em skills/.</div>
                 </div>
             </div>
         </aside>
@@ -186,10 +199,18 @@
                         <div class="composer-toolbar-left">
                             <button id="attachImageBtn" type="button" class="composer-icon-btn" title="Anexar imagens (ou cole com Ctrl+V / arraste aqui)">＋</button>
 
-                            <label class="composer-select-pill" title="Modelo do Orquestrador (Arquiteto e Revisor)">
+                            <label class="composer-select-pill" title="Modelo do Orquestrador (Arquiteto e Revisão Final Global)">
                                 <span class="pill-prefix">Orq</span>
                                 <select id="plannerModelSelect">
                                     <option value="">(mesmo do Dev)</option>
+                                </select>
+                            </label>
+
+                            <label class="composer-select-pill" title="Modelo do QA / Revisor Técnico (revisão de marcos e resgate, temperatura baixa)">
+                                <span class="pill-prefix">QA</span>
+                                <select id="reviewerModelSelect">
+                                    <option value="">(mesmo do Orq)</option>
+                                    <option value="__worker__">(mesmo do Dev)</option>
                                 </select>
                             </label>
 

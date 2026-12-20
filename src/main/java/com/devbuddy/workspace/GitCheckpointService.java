@@ -36,6 +36,8 @@ public class GitCheckpointService {
             .idea/
             .vscode/
             .devbuddy/tmp/
+            .devbuddy/logs/
+            .devbuddy/screenshots/
             *.log
             """;
 

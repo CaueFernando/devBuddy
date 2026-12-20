@@ -30,7 +30,10 @@ class SessionPersistenceServiceTest {
         AgentSession session = new AgentSession("abc12345", "Projeto Teste", tempDir.toString());
         session.setMode(AgentMode.AUTONOMOUS_GOAL);
         session.setModel("qwen3-coder-30b-a3b-instruct");
+        session.setReviewerModel("qwen3:30b");
+        session.setEnabledSkills(List.of("java-springboot-25", "web-ui-quality"));
         session.recordInference("ORCHESTRATOR", 1200L);
+        session.recordInference("REVIEWER", 850L);
         session.recordInference("CODER", 3400L);
         session.recordInference("CODER", 600L);
         session.addMessage(ChatMessage.user("Crie uma API"));
@@ -65,9 +68,13 @@ class SessionPersistenceServiceTest {
         assertThat(data.getId()).isEqualTo("abc12345");
         assertThat(data.getMode()).isEqualTo(AgentMode.AUTONOMOUS_GOAL);
         assertThat(data.getGoalState().getMilestones().getFirst().getCheckpointHash()).isEqualTo("a1b2c3d");
+        assertThat(data.getReviewerModel()).isEqualTo("qwen3:30b");
+        assertThat(data.getEnabledSkills()).containsExactly("java-springboot-25", "web-ui-quality");
         assertThat(data.getOrchestratorInferences()).isEqualTo(1);
+        assertThat(data.getReviewerInferences()).isEqualTo(1);
         assertThat(data.getCoderInferences()).isEqualTo(2);
         assertThat(data.getOrchestratorTokens()).isEqualTo(1200L);
+        assertThat(data.getReviewerTokens()).isEqualTo(850L);
         assertThat(data.getCoderTokens()).isEqualTo(4000L);
         assertThat(data.getEvents()).hasSize(1);
 
@@ -87,6 +94,8 @@ class SessionPersistenceServiceTest {
         List<PersistedSessionData> loaded = service.loadAll();
         assertThat(loaded).hasSize(1);
         assertThat(loaded.getFirst().getOrchestratorInferences()).isNull();
+        assertThat(loaded.getFirst().getReviewerInferences()).isNull();
         assertThat(loaded.getFirst().getCoderInferences()).isNull();
+        assertThat(loaded.getFirst().getEnabledSkills()).isNull();
     }
 }

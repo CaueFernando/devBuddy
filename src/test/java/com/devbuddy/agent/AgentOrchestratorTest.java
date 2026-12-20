@@ -160,6 +160,78 @@ class AgentOrchestratorTest {
     }
 
     @Test
+    void smartTruncationPreservesHeadErrorsAndTail(@TempDir Path workspace) {
+        TestHarness harness = createHarness(new StubLlmClient(List.of()));
+        harness.properties.getWorkspace().setMaxToolOutputChars(1200);
+        String filler = "INFO build step padding line 0123456789\n".repeat(40);
+        String raw = "HEAD_MARKER\n" + filler + "[ERROR] CRITICAL_CAUSE_IN_MIDDLE\n" + filler + "TAIL_SUMMARY_OK\n";
+
+        String truncated = harness.orchestrator.truncateToolOutput(raw);
+
+        assertThat(truncated).contains("HEAD_MARKER");
+        assertThat(truncated).contains("[ERROR] CRITICAL_CAUSE_IN_MIDDLE");
+        assertThat(truncated).contains("TAIL_SUMMARY_OK");
+        assertThat(truncated.length()).isLessThan(raw.length());
+    }
+
+    @Test
+    void emitsToolImagesAndRecordsInspectionScreenshots(@TempDir Path workspace) {
+        String fakeImg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        com.devbuddy.tool.AgentTool fakeInspect = new com.devbuddy.tool.AgentTool() {
+            @Override
+            public String getName() {
+                return "inspect_web_page";
+            }
+
+            @Override
+            public String getDescription() {
+                return "fake";
+            }
+
+            @Override
+            public java.util.Map<String, Object> getParametersSchema() {
+                return java.util.Map.of("type", "object");
+            }
+
+            @Override
+            public boolean isReadOnly() {
+                return true;
+            }
+
+            @Override
+            public com.devbuddy.tool.ToolResult execute(tools.jackson.databind.JsonNode arguments, com.devbuddy.tool.ToolContext context) {
+                return com.devbuddy.tool.ToolResult.okWithImages("report ok", List.of(fakeImg));
+            }
+        };
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                toolResponse("img_1", "inspect_web_page", "{}"),
+                textResponse("Inspeção concluída.")
+        ));
+        DevBuddyProperties props = new DevBuddyProperties();
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        ToolRegistry registry = new ToolRegistry(List.of(fakeInspect));
+        AgentOrchestrator orchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                new SystemPromptBuilder(), new OperationClassifier(objectMapper),
+                new com.devbuddy.skills.SkillService(props), objectMapper, props
+        );
+
+        AgentSession session = new AgentSession("s_img", "Img", workspace.toString());
+        session.setModel("local-test-model");
+        orchestrator.runTurn(session, "Inspecione a tela");
+
+        assertThat(session.snapshotInspectionScreenshots()).containsExactly(fakeImg);
+        assertThat(eventBus.getHistory("s_img"))
+                .filteredOn(ev -> "tool_finished".equals(ev.getType()))
+                .first()
+                .satisfies(ev -> assertThat(ev.getData().get("images")).isEqualTo(List.of(fakeImg)));
+    }
+
+    @Test
     void isolatedWorkerExcludesUpdatePlanTool(@TempDir Path workspace) {
         StubLlmClient stubLlm = new StubLlmClient(List.of(
                 textResponse("Concluído sem update_plan.")

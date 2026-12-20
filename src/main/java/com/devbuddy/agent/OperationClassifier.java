@@ -71,8 +71,35 @@ public class OperationClassifier {
             }
             case "run_command" -> {
                 String cmd = truncate(text(args, "command", ""), 70);
-                String detail = cmd.isEmpty() ? "Executando comando no terminal" : "Executando: " + cmd;
+                boolean bg = args != null && args.path("background").asBoolean(false);
+                String prefix = bg ? "Executando (background): " : "Executando: ";
+                String detail = cmd.isEmpty()
+                        ? (bg ? "Iniciando processo em background" : "Executando comando no terminal")
+                        : prefix + cmd;
                 yield OperationInfo.of(OperationCategory.EXECUTING, detail);
+            }
+            case "manage_background_process" -> {
+                String action = text(args, "action", "list");
+                String pid = text(args, "process_id", "");
+                String detail = pid.isEmpty()
+                        ? "Gerenciando processo em background: " + action
+                        : "Gerenciando processo " + pid + ": " + action;
+                yield OperationInfo.of(OperationCategory.EXECUTING, detail);
+            }
+            case "inspect_web_page" -> {
+                String url = truncate(text(args, "url", ""), 65);
+                String detail = url.isEmpty()
+                        ? "Inspecionando página/layout"
+                        : "Inspecionando página/layout: " + url;
+                yield OperationInfo.of(OperationCategory.INSPECTING, detail);
+            }
+            case "local_http_request" -> {
+                String method = text(args, "method", "GET").toUpperCase();
+                String url = truncate(text(args, "url", ""), 60);
+                String detail = url.isEmpty()
+                        ? "Testando endpoint local (" + method + ")"
+                        : "Testando endpoint local: " + method + " " + url;
+                yield OperationInfo.of(OperationCategory.INSPECTING, detail);
             }
             case "update_plan" -> {
                 int steps = args != null && args.has("steps") && args.get("steps").isArray()

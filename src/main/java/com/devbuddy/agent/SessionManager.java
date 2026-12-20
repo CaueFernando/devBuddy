@@ -3,6 +3,7 @@ package com.devbuddy.agent;
 import com.devbuddy.config.DevBuddyProperties;
 import com.devbuddy.persistence.PersistedSessionData;
 import com.devbuddy.persistence.SessionPersistenceService;
+import com.devbuddy.workspace.BackgroundProcessManager;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
@@ -42,6 +43,7 @@ public class SessionManager {
     private final EventBusService eventBusService;
     private final ApprovalService approvalService;
     private final SessionPersistenceService persistenceService;
+    private final BackgroundProcessManager backgroundProcessManager;
 
     private final Map<String, AgentSession> sessions = new ConcurrentHashMap<>();
     private final ExecutorService virtualExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -53,17 +55,21 @@ public class SessionManager {
             AgentSession session = new AgentSession(data.getId(), data.getTitle(), data.getWorkspacePath());
             session.setModel(data.getModel());
             session.setPlannerModel(data.getPlannerModel());
+            session.setReviewerModel(data.getReviewerModel());
             session.setMode(normalizeMode(data.getMode()));
             session.setAutoApproveWrites(data.isAutoApproveWrites());
             session.setAutoApproveCommands(data.isAutoApproveCommands());
             session.setWebAccessEnabled(data.getWebAccessEnabled() != null
                     ? data.getWebAccessEnabled()
                     : properties.getWeb().isEnabledByDefault());
+            session.setEnabledSkills(data.getEnabledSkills() == null ? null : new java.util.ArrayList<>(data.getEnabledSkills()));
             session.setLastPromptTokens(data.getLastPromptTokens());
             session.setTotalTokensUsed(data.getTotalTokensUsed());
             session.setOrchestratorInferences(data.getOrchestratorInferences() != null ? data.getOrchestratorInferences() : 0);
+            session.setReviewerInferences(data.getReviewerInferences() != null ? data.getReviewerInferences() : 0);
             session.setCoderInferences(data.getCoderInferences() != null ? data.getCoderInferences() : 0);
             session.setOrchestratorTokens(data.getOrchestratorTokens() != null ? data.getOrchestratorTokens() : 0L);
+            session.setReviewerTokens(data.getReviewerTokens() != null ? data.getReviewerTokens() : 0L);
             session.setCoderTokens(data.getCoderTokens() != null ? data.getCoderTokens() : 0L);
             session.setStatus(AgentSession.Status.IDLE);
             session.setUpdatedAt(data.getUpdatedAt() != null ? data.getUpdatedAt() : Instant.now());
@@ -123,6 +129,9 @@ public class SessionManager {
             session.setPlannerModel(plannerModel.trim());
         } else if (properties.getLlm().getPlannerModel() != null && !properties.getLlm().getPlannerModel().isBlank()) {
             session.setPlannerModel(properties.getLlm().getPlannerModel().trim());
+        }
+        if (properties.getLlm().getReviewerModel() != null && !properties.getLlm().getReviewerModel().isBlank()) {
+            session.setReviewerModel(properties.getLlm().getReviewerModel().trim());
         }
         session.setMode(normalizeMode(mode));
         session.setAutoApproveWrites(autoApproveWrites != null
@@ -256,6 +265,7 @@ public class SessionManager {
         if (session == null) {
             return false;
         }
+        backgroundProcessManager.stopAllForSession(sessionId);
         CancellationToken token = session.getActiveCancellation();
         if (token != null) {
             token.cancel();

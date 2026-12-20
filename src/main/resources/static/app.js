@@ -34,13 +34,21 @@ const state = {
     lastPromptTokens: 0,
     inferenceStats: {
         orchestratorInferences: 0,
+        reviewerInferences: 0,
         coderInferences: 0,
         orchestratorTokens: 0,
+        reviewerTokens: 0,
         coderTokens: 0
     },
     inferenceHistory: [],
+    availableSkills: [],
+    sessionEnabledSkills: null,
+    sessionAutoSkillIds: [],
     toolCardsById: new Map(),
-    subagents: new Map()
+    subagents: new Map(),
+    autoScrollPinned: true,
+    hasUnreadBelow: false,
+    lastTimelineScrollTop: 0
 };
 
 const els = {
@@ -50,6 +58,7 @@ const els = {
     githubConnectBtn: document.getElementById("githubConnectBtn"),
     githubStatusText: document.getElementById("githubStatusText"),
     plannerModelSelect: document.getElementById("plannerModelSelect"),
+    reviewerModelSelect: document.getElementById("reviewerModelSelect"),
     modelSelect: document.getElementById("modelSelect"),
     newProjectBtn: document.getElementById("newProjectBtn"),
     chooseWorkspaceBtn: document.getElementById("chooseWorkspaceBtn"),
@@ -88,11 +97,17 @@ const els = {
     inferenceTotalBadge: document.getElementById("inferenceTotalBadge"),
     orchestratorInferenceCount: document.getElementById("orchestratorInferenceCount"),
     orchestratorInferenceMeta: document.getElementById("orchestratorInferenceMeta"),
+    reviewerInferenceCount: document.getElementById("reviewerInferenceCount"),
+    reviewerInferenceMeta: document.getElementById("reviewerInferenceMeta"),
     coderInferenceCount: document.getElementById("coderInferenceCount"),
     coderInferenceMeta: document.getElementById("coderInferenceMeta"),
     orchestratorRatioBar: document.getElementById("orchestratorRatioBar"),
+    reviewerRatioBar: document.getElementById("reviewerRatioBar"),
     coderRatioBar: document.getElementById("coderRatioBar"),
     inferenceHistoryList: document.getElementById("inferenceHistoryList"),
+    skillsList: document.getElementById("skillsList"),
+    skillsModeBadge: document.getElementById("skillsModeBadge"),
+    resetSkillsAutoBtn: document.getElementById("resetSkillsAutoBtn"),
     subagentList: document.getElementById("subagentList"),
     timeline: document.getElementById("timeline"),
     scrollBottomBtn: document.getElementById("scrollBottomBtn"),
@@ -261,6 +276,7 @@ function bindEvents() {
         patchActiveSession({
             model: els.modelSelect.value,
             plannerModel: els.plannerModelSelect.value,
+            reviewerModel: els.reviewerModelSelect ? els.reviewerModelSelect.value : "",
             workspacePath: state.currentWorkspacePath,
             mode: els.modeSelect.value,
             autoApproveWrites: els.autoApproveWrites.checked,
@@ -271,6 +287,10 @@ function bindEvents() {
 
     els.modelSelect.addEventListener("change", syncSessionConfig);
     els.plannerModelSelect.addEventListener("change", syncSessionConfig);
+    if (els.reviewerModelSelect) els.reviewerModelSelect.addEventListener("change", syncSessionConfig);
+    if (els.resetSkillsAutoBtn) {
+        els.resetSkillsAutoBtn.addEventListener("click", () => patchActiveSession({ resetSkillsAuto: true }));
+    }
     els.modeSelect.addEventListener("change", syncSessionConfig);
     els.autoApproveWrites.addEventListener("change", syncSessionConfig);
     els.autoApproveCommands.addEventListener("change", syncSessionConfig);
@@ -285,9 +305,21 @@ function bindEvents() {
     if (els.welcomeGithubBtn) els.welcomeGithubBtn.addEventListener("click", () => openGitHubModal(false));
     if (els.sidebarNewProjectBtn) els.sidebarNewProjectBtn.addEventListener("click", openNewProjectModal);
 
+    els.timeline.addEventListener("wheel", (e) => {
+        if (e.deltaY < 0) {
+            state.autoScrollPinned = false;
+            updateScrollBottomButton();
+        }
+    }, { passive: true });
     els.timeline.addEventListener("scroll", updateScrollBottomButton);
     els.scrollBottomBtn.addEventListener("click", () => {
+        state.autoScrollPinned = true;
+        state.hasUnreadBelow = false;
+        els.scrollBottomBtn.classList.remove("has-unread");
+        els.scrollBottomBtn.title = "Ir para o final";
         els.timeline.scrollTo({ top: els.timeline.scrollHeight, behavior: "smooth" });
+        state.lastTimelineScrollTop = els.timeline.scrollHeight;
+        updateScrollBottomButton();
     });
 
     els.chooseWorkspaceBtn.addEventListener("click", () => openFolderPicker("workspace"));
@@ -425,8 +457,12 @@ async function loadSystemStatus() {
 
         const currentSelection = els.modelSelect.value;
         const currentPlannerSelection = els.plannerModelSelect.value;
+        const currentReviewerSelection = els.reviewerModelSelect ? els.reviewerModelSelect.value : "";
         els.modelSelect.innerHTML = `<option value="">(automático)</option>`;
         els.plannerModelSelect.innerHTML = `<option value="">(mesmo do Dev)</option>`;
+        if (els.reviewerModelSelect) {
+            els.reviewerModelSelect.innerHTML = `<option value="">(mesmo do Orq)</option><option value="__worker__">(mesmo do Dev)</option>`;
+        }
         for (const m of status.models || []) {
             const opt = document.createElement("option");
             opt.value = m.id;
@@ -437,6 +473,13 @@ async function loadSystemStatus() {
             pOpt.value = m.id;
             pOpt.textContent = m.id;
             els.plannerModelSelect.appendChild(pOpt);
+
+            if (els.reviewerModelSelect) {
+                const rOpt = document.createElement("option");
+                rOpt.value = m.id;
+                rOpt.textContent = m.id;
+                els.reviewerModelSelect.appendChild(rOpt);
+            }
         }
         if (currentSelection) {
             ensureSelectOption(els.modelSelect, currentSelection);
@@ -446,6 +489,11 @@ async function loadSystemStatus() {
             ensureSelectOption(els.plannerModelSelect, currentPlannerSelection);
             els.plannerModelSelect.value = currentPlannerSelection;
         }
+        if (els.reviewerModelSelect && currentReviewerSelection) {
+            ensureSelectOption(els.reviewerModelSelect, currentReviewerSelection);
+            els.reviewerModelSelect.value = currentReviewerSelection;
+        }
+        await loadSkillsCatalog();
 
         if (status.projectsRoot) {
             state.projectsRoot = status.projectsRoot;
@@ -530,6 +578,7 @@ async function createNewSession() {
             workspacePath: state.currentWorkspacePath || state.systemStatus?.defaultWorkspace || "",
             model: els.modelSelect.value || "",
             plannerModel: els.plannerModelSelect.value || "",
+            reviewerModel: els.reviewerModelSelect ? (els.reviewerModelSelect.value || "") : "",
             webAccessEnabled: els.webAccessEnabled.checked
         })
     });
@@ -589,6 +638,9 @@ async function selectSession(id) {
     }
 
     connectEventStream(id);
+    state.autoScrollPinned = true;
+    state.hasUnreadBelow = false;
+    scrollToBottom(true);
 }
 
 async function patchActiveSession(patch) {
@@ -621,18 +673,31 @@ function applySessionSummary(s) {
     } else {
         els.plannerModelSelect.value = "";
     }
+    if (els.reviewerModelSelect) {
+        if (s.reviewerModel) {
+            ensureSelectOption(els.reviewerModelSelect, s.reviewerModel);
+            els.reviewerModelSelect.value = s.reviewerModel;
+        } else {
+            els.reviewerModelSelect.value = "";
+        }
+    }
     els.modeSelect.value = s.mode === "DIRECT" ? "DIRECT" : "AUTONOMOUS_GOAL";
     els.autoApproveWrites.checked = !!s.autoApproveWrites;
     els.autoApproveCommands.checked = !!s.autoApproveCommands;
     els.webAccessEnabled.checked = s.webAccessEnabled !== false;
+    state.sessionEnabledSkills = Array.isArray(s.enabledSkills) ? [...s.enabledSkills] : null;
+    state.sessionAutoSkillIds = Array.isArray(s.autoSkillIds) ? [...s.autoSkillIds] : [];
+    renderSkillsPanel();
     syncTogglePills();
 
     updateStatusUI(s.status || "IDLE");
     updateTokenMeter(s.lastPromptTokens || 0, s.contextWindowTokens || 32768);
     state.inferenceStats = {
         orchestratorInferences: Math.max(0, s.orchestratorInferences || 0),
+        reviewerInferences: Math.max(0, s.reviewerInferences || 0),
         coderInferences: Math.max(0, s.coderInferences || 0),
         orchestratorTokens: Math.max(0, s.orchestratorTokens || 0),
+        reviewerTokens: Math.max(0, s.reviewerTokens || 0),
         coderTokens: Math.max(0, s.coderTokens || 0)
     };
     renderInferencePanel();
@@ -872,7 +937,87 @@ function renderPlan(steps) {
     }
 }
 
+async function loadSkillsCatalog() {
+    try {
+        const list = await api("/api/system/skills");
+        state.availableSkills = Array.isArray(list) ? list : [];
+    } catch {
+        state.availableSkills = [];
+    }
+    renderSkillsPanel();
+}
+
+function renderSkillsPanel() {
+    if (!els.skillsList) return;
+    els.skillsList.innerHTML = "";
+    const skills = state.availableSkills || [];
+    const isManual = Array.isArray(state.sessionEnabledSkills);
+    if (els.skillsModeBadge) {
+        els.skillsModeBadge.textContent = isManual
+            ? `${state.sessionEnabledSkills.length}/${skills.length}`
+            : "auto";
+    }
+    if (els.resetSkillsAutoBtn) {
+        els.resetSkillsAutoBtn.classList.toggle("hidden", !isManual);
+    }
+
+    if (skills.length === 0) {
+        els.skillsList.innerHTML = `<div class="empty-hint">Nenhuma skill em skills/.</div>`;
+        return;
+    }
+
+    const activeSet = new Set(
+        (isManual ? state.sessionEnabledSkills : state.sessionAutoSkillIds)
+            .map(id => String(id).toLowerCase())
+    );
+
+    for (const skill of skills) {
+        const idLower = String(skill.id).toLowerCase();
+        const checked = activeSet.has(idLower);
+
+        const row = document.createElement("label");
+        row.className = "skill-toggle-row" + (!isManual ? " is-auto" : "");
+        row.title = isManual
+            ? `Skill: ${skill.id}.md (clique para ativar/desativar nesta sessão)`
+            : `Skill: ${skill.id}.md (modo automático — clique para fixar manualmente)`;
+
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = checked;
+        checkbox.addEventListener("change", () => {
+            const base = isManual ? [...state.sessionEnabledSkills] : [...state.sessionAutoSkillIds];
+            const nextSet = new Set(base.filter(Boolean));
+            if (checkbox.checked) {
+                nextSet.add(skill.id);
+            } else {
+                for (const item of [...nextSet]) {
+                    if (String(item).toLowerCase() === idLower) {
+                        nextSet.delete(item);
+                    }
+                }
+            }
+            patchActiveSession({ enabledSkills: [...nextSet] });
+        });
+
+        const textWrap = document.createElement("span");
+        textWrap.className = "skill-toggle-text";
+        const titleEl = document.createElement("span");
+        titleEl.className = "skill-title-text";
+        titleEl.textContent = skill.title || skill.id;
+        const idEl = document.createElement("span");
+        idEl.className = "skill-id-sub";
+        idEl.textContent = `${skill.id}.md`;
+        textWrap.appendChild(titleEl);
+        textWrap.appendChild(idEl);
+
+        row.appendChild(checkbox);
+        row.appendChild(textWrap);
+        els.skillsList.appendChild(row);
+    }
+}
+
 function renderSubagents() {
+    if (!els.subagentList) return;
     els.subagentList.innerHTML = "";
     if (state.subagents.size === 0) {
         els.subagentList.innerHTML = `<div class="empty-hint">Nenhum subagente ativo.</div>`;
@@ -1121,6 +1266,8 @@ async function compactActiveSession() {
 function handleAgentEvent(ev, isReplay) {
     const d = ev.data || {};
     const agentPrefix = ev.agentName && ev.agentName !== "main" ? `[${ev.agentName}] ` : "";
+    let shouldScroll = false;
+    let forceScroll = false;
 
     switch (ev.type) {
         case "status_changed":
@@ -1133,14 +1280,18 @@ function handleAgentEvent(ev, isReplay) {
         case "user_message":
             flushActiveTypewriter();
             appendMessageCard("user", "Você", d.content || "", false, d.images || []);
+            shouldScroll = true;
+            forceScroll = true;
             break;
 
         case "reasoning_delta":
             appendReasoningDelta(resolveActorMeta(ev.agentName, d), d.delta || "");
+            shouldScroll = true;
             break;
 
         case "reasoning_done":
             finalizeReasoning(resolveActorMeta(ev.agentName, d), d.reasoning || "");
+            shouldScroll = true;
             break;
 
         case "operation_status":
@@ -1149,6 +1300,7 @@ function handleAgentEvent(ev, isReplay) {
 
         case "generation_progress":
             updateGenerationProgress(`${agentPrefix}⚡ ${d.status || "Gerando resposta..."} (${d.chars || 0} caracteres)`);
+            shouldScroll = true;
             break;
 
         case "tool_streaming":
@@ -1162,21 +1314,25 @@ function handleAgentEvent(ev, isReplay) {
 
         case "content_delta":
             appendAssistantDelta(resolveActorMeta(ev.agentName, d), d.delta || "");
+            shouldScroll = true;
             break;
 
         case "assistant_done":
             clearGenerationProgress();
             finalizeAssistantMessage(resolveActorMeta(ev.agentName, d), d.content || "", isReplay);
+            shouldScroll = true;
             break;
 
         case "tool_started":
             flushActiveTypewriter();
             clearGenerationProgress();
             createOrUpdateToolCard(ev.agentName, d.toolCallId, d.toolName, d.arguments, d, null);
+            shouldScroll = true;
             break;
 
         case "tool_finished":
             createOrUpdateToolCard(ev.agentName, d.toolCallId, d.toolName, null, null, d);
+            shouldScroll = true;
             break;
 
         case "plan_updated":
@@ -1194,15 +1350,18 @@ function handleAgentEvent(ev, isReplay) {
             const suffix = Number.isFinite(rem) ? ` (${rem} marco(s) pendente(s))` : "";
             const currentNote = d.updatedCurrent ? " (marco atual atualizado)" : "";
             appendNotice("info", `🧭 Orquestrador ajustou o plano${currentNote}: ${reason}${suffix}`);
+            shouldScroll = true;
             break;
         }
 
         case "goal_rollback":
             appendNotice("warn", `↩️ Rollback automático do marco "${d.milestoneTitle}" para o commit ${d.commitHash}: ${d.reason}`);
+            shouldScroll = true;
             break;
 
         case "approval_required":
             appendApprovalCard(d);
+            shouldScroll = true;
             break;
 
         case "approval_resolved":
@@ -1213,6 +1372,7 @@ function handleAgentEvent(ev, isReplay) {
             state.subagents.set(ev.agentName, { role: d.role, task: d.task, done: false });
             renderSubagents();
             appendNotice("info", `Subagente ${ev.agentName} (${d.role}) iniciado: ${d.task}`);
+            shouldScroll = true;
             break;
 
         case "subagent_finished":
@@ -1222,6 +1382,7 @@ function handleAgentEvent(ev, isReplay) {
                 renderSubagents();
             }
             appendNotice("info", `Subagente ${ev.agentName} concluiu.`);
+            shouldScroll = true;
             break;
 
         case "inference_metrics":
@@ -1234,22 +1395,26 @@ function handleAgentEvent(ev, isReplay) {
 
         case "context_compacted":
             appendNotice("info", `Contexto compactado: ${d.beforeTokens} → ${d.afterTokens} tokens (${d.removedMessages} mensagens resumidas).`);
+            shouldScroll = true;
             break;
 
         case "circuit_breaker":
             appendNotice("warn", `${agentPrefix}Circuit Breaker: ${d.message}`);
+            shouldScroll = true;
             break;
 
         case "run_cancelled":
             resetStreamingBuffers();
             hideLiveFocusBar();
             appendNotice("warn", d.message || "Execução cancelada.");
+            shouldScroll = true;
             break;
 
         case "run_error":
             resetStreamingBuffers();
             hideLiveFocusBar();
             appendNotice("error", "Erro na execução: " + (d.message || "desconhecido"));
+            shouldScroll = true;
             break;
 
         case "run_finished":
@@ -1259,8 +1424,11 @@ function handleAgentEvent(ev, isReplay) {
             break;
     }
 
-    if (!isReplay) {
-        scrollToBottom();
+    if (!isReplay && shouldScroll) {
+        if (forceScroll) {
+            state.autoScrollPinned = true;
+        }
+        scrollToBottom(forceScroll);
     }
 }
 
@@ -1423,8 +1591,21 @@ async function createNewFolder() {
 }
 
 function updateScrollBottomButton() {
-    const distanceFromBottom = els.timeline.scrollHeight - els.timeline.scrollTop - els.timeline.clientHeight;
-    els.scrollBottomBtn.classList.toggle("hidden", distanceFromBottom < 120);
+    const currentTop = els.timeline.scrollTop;
+    const distanceFromBottom = els.timeline.scrollHeight - currentTop - els.timeline.clientHeight;
+    if (distanceFromBottom <= 48) {
+        state.autoScrollPinned = true;
+        state.hasUnreadBelow = false;
+    } else if (currentTop < state.lastTimelineScrollTop - 2) {
+        state.autoScrollPinned = false;
+    }
+    state.lastTimelineScrollTop = currentTop;
+
+    const showBtn = !state.autoScrollPinned || distanceFromBottom >= 120;
+    els.scrollBottomBtn.classList.toggle("hidden", !showBtn);
+    const hasUnread = !state.autoScrollPinned && state.hasUnreadBelow;
+    els.scrollBottomBtn.classList.toggle("has-unread", hasUnread);
+    els.scrollBottomBtn.title = hasUnread ? "Novas atualizações — ir para o final" : "Ir para o final";
 }
 
 async function confirmSelectedFolder() {
@@ -1816,37 +1997,59 @@ function resolveActorMeta(agentName, data) {
     const rawName = String(agentName || "main").trim();
     const lower = rawName.toLowerCase();
     const explicitRole = data?.role ? String(data.role).toUpperCase() : "";
-    const isOrch = explicitRole === "ORCHESTRATOR"
-            || (!explicitRole && (
-                lower === "architect"
+
+    let role = explicitRole;
+    if (!role) {
+        if (lower === "reviewer-final"
+                || lower === "architect"
                 || lower.startsWith("architect-")
-                || lower.startsWith("reviewer")
                 || lower === "planner"
                 || lower.startsWith("planner-")
                 || lower === "orchestrator"
-                || lower.startsWith("orchestrator-")
-            ));
+                || lower.startsWith("orchestrator-checkin-")) {
+            role = "ORCHESTRATOR";
+        } else if (lower === "reviewer"
+                || lower.startsWith("reviewer-")
+                || lower === "qa"
+                || lower.startsWith("qa-")
+                || lower.startsWith("orchestrator-rescue-")) {
+            role = "REVIEWER";
+        } else if (lower.startsWith("orchestrator-")) {
+            role = "ORCHESTRATOR";
+        } else {
+            role = "CODER";
+        }
+    }
 
-    const role = isOrch ? "ORCHESTRATOR" : "CODER";
-    const roleLabel = isOrch ? "Orquestrador" : "Coder";
-    const roleClass = isOrch ? "role-orchestrator" : "role-coder";
+    const roleLabel = role === "ORCHESTRATOR"
+        ? "Orquestrador"
+        : role === "REVIEWER"
+            ? "QA / Revisor"
+            : "Coder";
+    const roleClass = role === "ORCHESTRATOR"
+        ? "role-orchestrator"
+        : role === "REVIEWER"
+            ? "role-reviewer"
+            : "role-coder";
 
     let agentLabel = "";
     if (lower === "architect" || lower.startsWith("architect-")) {
         agentLabel = "Arquiteto";
+    } else if (lower.startsWith("qa-rescue-m")) {
+        agentLabel = `Resgate · m${rawName.slice("qa-rescue-m".length)}`;
     } else if (lower.startsWith("orchestrator-rescue-m")) {
         agentLabel = `Resgate · m${rawName.slice("orchestrator-rescue-m".length)}`;
     } else if (lower.startsWith("orchestrator-checkin-")) {
         const target = rawName.slice("orchestrator-checkin-".length).replace(/^worker-/i, "");
         agentLabel = `Check-in · ${target}`;
     } else if (lower === "reviewer-final") {
-        agentLabel = "Revisor · Final";
+        agentLabel = "Avaliação · Final";
     } else if (lower.startsWith("reviewer-")) {
         const revPart = rawName.slice("reviewer-".length);
         const match = revPart.match(/^(.+)-r(\d+)$/i);
-        agentLabel = match ? `Revisor · ${match[1]} (r${match[2]})` : `Revisor · ${revPart}`;
-    } else if (lower === "reviewer") {
-        agentLabel = "Revisor";
+        agentLabel = match ? `QA · ${match[1]} (r${match[2]})` : `QA · ${revPart}`;
+    } else if (lower === "reviewer" || lower === "qa") {
+        agentLabel = "QA";
     } else if (lower.startsWith("worker-m")) {
         agentLabel = `Marco ${rawName.slice("worker-m".length)}`;
     } else if (lower === "polish-final") {
@@ -1874,20 +2077,26 @@ function resolveActorMeta(agentName, data) {
 function recordInferenceEvent(ev, d, isReplay) {
     const actor = resolveActorMeta(ev.agentName, d);
     const orchInf = Number(d.orchestratorInferences) || 0;
+    const revInf = Number(d.reviewerInferences) || 0;
     const coderInf = Number(d.coderInferences) || 0;
     const orchTok = Number(d.orchestratorTokens) || 0;
+    const revTok = Number(d.reviewerTokens) || 0;
     const coderTok = Number(d.coderTokens) || 0;
 
     if (isReplay) {
         state.inferenceStats.orchestratorInferences = Math.max(state.inferenceStats.orchestratorInferences, orchInf);
+        state.inferenceStats.reviewerInferences = Math.max(state.inferenceStats.reviewerInferences, revInf);
         state.inferenceStats.coderInferences = Math.max(state.inferenceStats.coderInferences, coderInf);
         state.inferenceStats.orchestratorTokens = Math.max(state.inferenceStats.orchestratorTokens, orchTok);
+        state.inferenceStats.reviewerTokens = Math.max(state.inferenceStats.reviewerTokens, revTok);
         state.inferenceStats.coderTokens = Math.max(state.inferenceStats.coderTokens, coderTok);
     } else {
         state.inferenceStats = {
             orchestratorInferences: orchInf,
+            reviewerInferences: revInf,
             coderInferences: coderInf,
             orchestratorTokens: orchTok,
+            reviewerTokens: revTok,
             coderTokens: coderTok
         };
     }
@@ -1913,18 +2122,23 @@ function recordInferenceEvent(ev, d, isReplay) {
 function renderInferencePanel() {
     if (!els.inferenceTotalBadge) return;
     const orch = state.inferenceStats.orchestratorInferences || 0;
+    const rev = state.inferenceStats.reviewerInferences || 0;
     const coder = state.inferenceStats.coderInferences || 0;
-    const total = orch + coder;
+    const total = orch + rev + coder;
 
     els.inferenceTotalBadge.textContent = String(total);
     els.orchestratorInferenceCount.textContent = String(orch);
+    if (els.reviewerInferenceCount) els.reviewerInferenceCount.textContent = String(rev);
     els.coderInferenceCount.textContent = String(coder);
     els.orchestratorInferenceMeta.textContent = formatCompactTokens(state.inferenceStats.orchestratorTokens);
+    if (els.reviewerInferenceMeta) els.reviewerInferenceMeta.textContent = formatCompactTokens(state.inferenceStats.reviewerTokens);
     els.coderInferenceMeta.textContent = formatCompactTokens(state.inferenceStats.coderTokens);
 
     const orchPct = total > 0 ? (orch / total) * 100 : 0;
+    const revPct = total > 0 ? (rev / total) * 100 : 0;
     const coderPct = total > 0 ? (coder / total) * 100 : 0;
     els.orchestratorRatioBar.style.width = `${orchPct}%`;
+    if (els.reviewerRatioBar) els.reviewerRatioBar.style.width = `${revPct}%`;
     els.coderRatioBar.style.width = `${coderPct}%`;
 
     els.inferenceHistoryList.innerHTML = "";
@@ -1973,7 +2187,11 @@ function appendMessageCard(kind, roleOrActor, content, rawTextOnly, images = [])
     const card = document.createElement("div");
     let extraClass = "";
     if (kind === "assistant" && roleOrActor && typeof roleOrActor === "object") {
-        extraClass = roleOrActor.role === "ORCHESTRATOR" ? " from-orchestrator" : " from-coder";
+        extraClass = roleOrActor.role === "ORCHESTRATOR"
+            ? " from-orchestrator"
+            : roleOrActor.role === "REVIEWER"
+                ? " from-reviewer"
+                : " from-coder";
     }
     card.className = `msg-card msg-${kind}${extraClass}`;
 
@@ -2112,7 +2330,7 @@ function createOrUpdateToolCard(agentName, toolCallId, toolName, rawArgs, starte
         details.innerHTML = `
             <summary>
                 <div class="tool-summary-wrap">
-                    <span class="tool-actor-tag ${escapeHtml(actor.roleClass)}" title="${escapeHtml(actor.model || actor.roleLabel)}">${escapeHtml(actor.role === "ORCHESTRATOR" ? "Orq" : "Coder")}</span>
+                    <span class="tool-actor-tag ${escapeHtml(actor.roleClass)}" title="${escapeHtml(actor.model || actor.roleLabel)}">${escapeHtml(actor.role === "ORCHESTRATOR" ? "Orq" : actor.role === "REVIEWER" ? "QA" : "Coder")}</span>
                     <span class="tool-category-pill cat-executing">⚙️ Execução</span>
                     <span class="tool-summary-text">${escapeHtml(prefix + (toolName || "tool"))}</span>
                     <span class="tool-name-subtle">${escapeHtml(toolName || "tool")}</span>
@@ -2164,6 +2382,25 @@ function createOrUpdateToolCard(agentName, toolCallId, toolName, rawArgs, starte
             outPre.textContent = finishedData.output;
             resultArea.appendChild(label);
             resultArea.appendChild(outPre);
+        }
+
+        if (Array.isArray(finishedData.images) && finishedData.images.length > 0) {
+            const shotLabel = document.createElement("div");
+            shotLabel.innerHTML = "<strong>Capturas visuais:</strong>";
+            const grid = document.createElement("div");
+            grid.className = "msg-images-grid tool-screenshots-grid";
+            for (const src of finishedData.images) {
+                const img = document.createElement("img");
+                img.className = "msg-image-thumb";
+                img.src = src;
+                img.alt = "Captura de inspeção visual";
+                img.loading = "lazy";
+                img.addEventListener("click", () => openLightbox(src));
+                grid.appendChild(img);
+            }
+            resultArea.appendChild(shotLabel);
+            resultArea.appendChild(grid);
+            details.open = true;
         }
 
         if (finishedData.diff) {
@@ -2247,8 +2484,16 @@ function prettyJson(raw) {
     }
 }
 
-function scrollToBottom() {
+function scrollToBottom(force = false) {
+    if (!force && !state.autoScrollPinned) {
+        state.hasUnreadBelow = true;
+        updateScrollBottomButton();
+        return;
+    }
     els.timeline.scrollTop = els.timeline.scrollHeight;
+    state.lastTimelineScrollTop = els.timeline.scrollTop;
+    state.hasUnreadBelow = false;
+    updateScrollBottomButton();
 }
 
 function escapeHtml(str) {

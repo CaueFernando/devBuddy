@@ -14,9 +14,11 @@ devbuddy:
     planner-base-url: ""
     api-key: ollama
     default-model: ""
-    planner-model: devbuddy-orchestrator:latest
-    worker-model: devbuddy-coder:latest
+    planner-model: ""
+    reviewer-model: ""
+    worker-model: ""
     temperature: 0.85
+    reviewer-temperature: 0.2
     top-p: 0.95
     max-output-tokens: 16384
     context-window-tokens: 131072
@@ -32,6 +34,7 @@ devbuddy:
     max-iterations-per-milestone: 0
     max-attempts-per-milestone: 3
     max-review-rounds: 1
+    max-final-replan-cycles: 2
     orchestrator-checkin-interval: 0
     review-only-at-end: true
     auto-git-checkpoints: true
@@ -62,3 +65,7 @@ devbuddy:
     allow-local-hosts: false
   browser:
     auto-open: true
+    executable-path: ""
+    inspection-timeout-seconds: 20
+    default-viewport-width: 1280
+    default-viewport-height: 800

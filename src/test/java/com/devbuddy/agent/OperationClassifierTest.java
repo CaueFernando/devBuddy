@@ -42,6 +42,22 @@ class OperationClassifierTest {
         var subagent = classifier.classifyTool("delegate_subagent", "{\"role\":\"researcher\",\"task\":\"Analisar pom.xml\"}");
         assertThat(subagent.category()).isEqualTo(OperationCategory.DELEGATING);
         assertThat(subagent.summary()).isEqualTo("Subagente researcher: Analisar pom.xml");
+
+        var bgRun = classifier.classifyTool("run_command", "{\"command\":\"mvn spring-boot:run\",\"background\":true}");
+        assertThat(bgRun.category()).isEqualTo(OperationCategory.EXECUTING);
+        assertThat(bgRun.summary()).isEqualTo("Executando (background): mvn spring-boot:run");
+
+        var manageBg = classifier.classifyTool("manage_background_process", "{\"action\":\"logs\",\"process_id\":\"bg-1\"}");
+        assertThat(manageBg.category()).isEqualTo(OperationCategory.EXECUTING);
+        assertThat(manageBg.summary()).isEqualTo("Gerenciando processo bg-1: logs");
+
+        var inspect = classifier.classifyTool("inspect_web_page", "{\"url\":\"http://localhost:8081/\"}");
+        assertThat(inspect.category()).isEqualTo(OperationCategory.INSPECTING);
+        assertThat(inspect.summary()).isEqualTo("Inspecionando página/layout: http://localhost:8081/");
+
+        var httpReq = classifier.classifyTool("local_http_request", "{\"method\":\"POST\",\"url\":\"http://localhost:8081/api/items\"}");
+        assertThat(httpReq.category()).isEqualTo(OperationCategory.INSPECTING);
+        assertThat(httpReq.summary()).isEqualTo("Testando endpoint local: POST http://localhost:8081/api/items");
     }
 
     @Test

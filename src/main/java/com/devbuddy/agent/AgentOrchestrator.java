@@ -16,8 +16,9 @@ import com.devbuddy.tool.SubagentRunner;
 import com.devbuddy.tool.ToolContext;
 import com.devbuddy.tool.ToolRegistry;
 import com.devbuddy.tool.ToolResult;
-import lombok.RequiredArgsConstructor;
+import com.devbuddy.workspace.BackgroundProcessManager;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
@@ -41,7 +42,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AgentOrchestrator implements SubagentRunner {
 
     private final LlmClient llmClient;
@@ -55,6 +55,62 @@ public class AgentOrchestrator implements SubagentRunner {
     private final SkillService skillService;
     private final ObjectMapper objectMapper;
     private final DevBuddyProperties properties;
+    private final BackgroundProcessManager backgroundProcessManager;
+
+    public AgentOrchestrator(
+            LlmClient llmClient,
+            ToolRegistry toolRegistry,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            ContextCompactor contextCompactor,
+            TokenEstimator tokenEstimator,
+            SystemPromptBuilder systemPromptBuilder,
+            OperationClassifier operationClassifier,
+            SkillService skillService,
+            ObjectMapper objectMapper,
+            DevBuddyProperties properties
+    ) {
+        this(
+                llmClient, toolRegistry, eventBusService, approvalService, compactorOrNull(contextCompactor),
+                tokenEstimator, systemPromptBuilder, operationClassifier, skillService,
+                objectMapper, properties, new BackgroundProcessManager()
+        );
+    }
+
+    private static ContextCompactor compactorOrNull(ContextCompactor compactor) {
+        return compactor;
+    }
+
+    @Autowired
+    public AgentOrchestrator(
+            LlmClient llmClient,
+            ToolRegistry toolRegistry,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            ContextCompactor contextCompactor,
+            TokenEstimator tokenEstimator,
+            SystemPromptBuilder systemPromptBuilder,
+            OperationClassifier operationClassifier,
+            SkillService skillService,
+            ObjectMapper objectMapper,
+            DevBuddyProperties properties,
+            BackgroundProcessManager backgroundProcessManager
+    ) {
+        this.llmClient = llmClient;
+        this.toolRegistry = toolRegistry;
+        this.eventBusService = eventBusService;
+        this.approvalService = approvalService;
+        this.contextCompactor = contextCompactor;
+        this.tokenEstimator = tokenEstimator;
+        this.systemPromptBuilder = systemPromptBuilder;
+        this.operationClassifier = operationClassifier;
+        this.skillService = skillService;
+        this.objectMapper = objectMapper;
+        this.properties = properties;
+        this.backgroundProcessManager = backgroundProcessManager != null
+                ? backgroundProcessManager
+                : new BackgroundProcessManager();
+    }
 
     public record WorkerOutcome(
             boolean completedCleanly,
@@ -89,7 +145,8 @@ public class AgentOrchestrator implements SubagentRunner {
             String model = resolveModel(session);
             String skillsBlock = skillService.buildRelevantSkillsBlock(
                     Path.of(session.getWorkspacePath()).toAbsolutePath().normalize(),
-                    userPrompt
+                    userPrompt,
+                    session.getEnabledSkills()
             );
             String expectedSystemPrompt = systemPromptBuilder.buildMainPrompt(
                     session.getMode(), session.getWorkspacePath(), skillsBlock);
@@ -134,6 +191,7 @@ public class AgentOrchestrator implements SubagentRunner {
                     "message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()
             ));
         } finally {
+            backgroundProcessManager.stopAllForSession(session.getId());
             approvalService.cancelAllForSession(session.getId());
             session.setActiveCancellation(null);
             if (session.getStatus() != AgentSession.Status.ERROR) {
@@ -405,11 +463,14 @@ public class AgentOrchestrator implements SubagentRunner {
                     model
             );
 
+            double requestTemperature = "REVIEWER".equals(agentRole)
+                    ? properties.getLlm().getReviewerTemperature()
+                    : properties.getLlm().getTemperature();
             LlmRequest request = LlmRequest.builder()
                     .model(model)
                     .messages(workingHistory)
                     .tools(toolSpecs)
-                    .temperature(properties.getLlm().getTemperature())
+                    .temperature(requestTemperature)
                     .topP(properties.getLlm().getTopP())
                     .maxTokens(properties.getLlm().getMaxOutputTokens())
                     .stream(true)
@@ -768,6 +829,10 @@ public class AgentOrchestrator implements SubagentRunner {
                 if (result.diff() != null && !result.diff().isBlank()) {
                     finishedData.put("diff", result.diff());
                 }
+                if (result.images() != null && !result.images().isEmpty()) {
+                    finishedData.put("images", result.images());
+                    session.recordInspectionScreenshots(result.images());
+                }
                 eventBusService.emit(session.getId(), agentName, "tool_finished", finishedData);
 
                 if (result.success()) {
@@ -775,7 +840,7 @@ public class AgentOrchestrator implements SubagentRunner {
                     if ("write_file".equals(toolName) || "edit_file".equals(toolName)) {
                         String editedPath = extractPathArg(rawArgs);
                         modifiedFilesSinceVerify.add(editedPath.isEmpty() ? toolName : editedPath);
-                    } else if ("run_command".equals(toolName)) {
+                    } else if ("run_command".equals(toolName) && !isBackgroundRunCommand(rawArgs, result.output())) {
                         modifiedFilesSinceVerify.clear();
                         lastCommandFailed = false;
                         verifiedCommandPassed = true;
@@ -886,7 +951,7 @@ public class AgentOrchestrator implements SubagentRunner {
         if (taskSummary.length() > 1200) {
             taskSummary = taskSummary.substring(0, 1200) + "...";
         }
-        String skillsBlock = skillService.buildRelevantSkillsBlock(workspaceRoot, taskSummary);
+        String skillsBlock = skillService.buildRelevantSkillsBlock(workspaceRoot, taskSummary, session.getEnabledSkills());
 
         StringBuilder recentTranscript = new StringBuilder();
         int start = Math.max(2, workingHistory.size() - 8);
@@ -943,13 +1008,24 @@ public class AgentOrchestrator implements SubagentRunner {
             return "CODER";
         }
         String lower = agentName.trim().toLowerCase();
-        if (lower.equals("architect")
+        if (lower.equals("reviewer-final")
+                || lower.equals("architect")
                 || lower.startsWith("architect-")
-                || lower.startsWith("reviewer")
                 || lower.equals("planner")
                 || lower.startsWith("planner-")
                 || lower.equals("orchestrator")
-                || lower.startsWith("orchestrator-")) {
+                || lower.startsWith("orchestrator-checkin-")
+                || lower.equals("orchestrator-checkin")) {
+            return "ORCHESTRATOR";
+        }
+        if (lower.equals("reviewer")
+                || lower.startsWith("reviewer-")
+                || lower.equals("qa")
+                || lower.startsWith("qa-")
+                || lower.startsWith("orchestrator-rescue-")) {
+            return "REVIEWER";
+        }
+        if (lower.startsWith("orchestrator-")) {
             return "ORCHESTRATOR";
         }
         return "CODER";
@@ -1195,7 +1271,7 @@ public class AgentOrchestrator implements SubagentRunner {
                         .map(ModelInfo::getId)
                         .filter(id -> {
                             String lower = id.toLowerCase();
-                            return lower.contains("gemma-4-26b") || lower.contains("26b-a4b");
+                            return lower.contains("gemma4:26b") || lower.contains("gemma-4-26b") || lower.contains("26b-a4b");
                         })
                         .findFirst())
                 .or(() -> models.stream()
@@ -1224,10 +1300,25 @@ public class AgentOrchestrator implements SubagentRunner {
                         .findFirst()
                         .or(() -> models.stream()
                                 .map(ModelInfo::getId)
+                                .filter(id -> id.toLowerCase().contains("qwen3.5"))
+                                .findFirst())
+                        .or(() -> models.stream()
+                                .map(ModelInfo::getId)
                                 .filter(id -> {
                                     String lower = id.toLowerCase();
-                                    return lower.contains("gemma-4-31b") || lower.contains("31b");
+                                    return lower.contains("gemma4:31b") || lower.contains("gemma-4-31b") || lower.contains("31b");
                                 })
+                                .findFirst())
+                        .or(() -> models.stream()
+                                .map(ModelInfo::getId)
+                                .filter(id -> {
+                                    String lower = id.toLowerCase();
+                                    return lower.contains("gemma4:26b") || lower.contains("26b-a4b");
+                                })
+                                .findFirst())
+                        .or(() -> models.stream()
+                                .map(ModelInfo::getId)
+                                .filter(id -> id.toLowerCase().contains("qwen3:30b"))
                                 .findFirst())
                         .orElse(null);
                 if (preferred != null) {
@@ -1243,6 +1334,41 @@ public class AgentOrchestrator implements SubagentRunner {
     String resolvePlannerBaseUrl() {
         String baseUrl = properties.getLlm().getPlannerBaseUrl();
         return (baseUrl != null && !baseUrl.isBlank()) ? baseUrl.trim() : null;
+    }
+
+    String resolveReviewerModel(AgentSession session) {
+        String configured = resolveRawReviewerSetting(session);
+        if (configured.isEmpty() || "__planner__".equalsIgnoreCase(configured)) {
+            return resolvePlannerModel(session);
+        }
+        if ("__worker__".equalsIgnoreCase(configured)) {
+            return resolveWorkerModel(session);
+        }
+        return configured;
+    }
+
+    String resolveReviewerBaseUrl(AgentSession session) {
+        String configured = resolveRawReviewerSetting(session);
+        if (configured.isEmpty() || "__planner__".equalsIgnoreCase(configured)) {
+            return resolvePlannerBaseUrl();
+        }
+        return null;
+    }
+
+    boolean hasDistinctQaActor(AgentSession session) {
+        String configured = resolveRawReviewerSetting(session);
+        if (configured.isEmpty() || "__planner__".equalsIgnoreCase(configured)) {
+            return false;
+        }
+        return !resolveReviewerModel(session).equals(resolvePlannerModel(session));
+    }
+
+    private String resolveRawReviewerSetting(AgentSession session) {
+        if (session.getReviewerModel() != null && !session.getReviewerModel().isBlank()) {
+            return session.getReviewerModel().trim();
+        }
+        String prop = properties.getLlm().getReviewerModel();
+        return prop == null ? "" : prop.trim();
     }
 
     private int[] updateTokenMetrics(
@@ -1299,13 +1425,15 @@ public class AgentOrchestrator implements SubagentRunner {
         payload.put("totalTokens", totalTokens);
         payload.put("status", finishReason == null || finishReason.isBlank() ? "ok" : finishReason);
         payload.put("orchestratorInferences", session.getOrchestratorInferences());
+        payload.put("reviewerInferences", session.getReviewerInferences());
         payload.put("coderInferences", session.getCoderInferences());
         payload.put("orchestratorTokens", session.getOrchestratorTokens());
+        payload.put("reviewerTokens", session.getReviewerTokens());
         payload.put("coderTokens", session.getCoderTokens());
         eventBusService.emit(session.getId(), agentName, "inference_metrics", payload);
     }
 
-    private String truncateToolOutput(String output) {
+    String truncateToolOutput(String output) {
         if (output == null) {
             return "";
         }
@@ -1313,7 +1441,68 @@ public class AgentOrchestrator implements SubagentRunner {
         if (output.length() <= limit) {
             return output;
         }
-        return output.substring(0, limit) + "\n... (saída truncada em " + limit + " caracteres)";
+        int headLen = Math.max(150, (int) (limit * 0.20));
+        int tailLen = Math.max(300, (int) (limit * 0.55));
+        int middleBudget = Math.max(120, limit - headLen - tailLen - 160);
+
+        String head = output.substring(0, headLen);
+        String middle = output.substring(headLen, output.length() - tailLen);
+        String tail = output.substring(output.length() - tailLen);
+
+        StringBuilder errorHighlights = new StringBuilder();
+        if (middleBudget > 100) {
+            for (String line : middle.split("\\R")) {
+                if (isHighSignalLogLine(line)) {
+                    String candidate = line.length() > 240 ? line.substring(0, 240) + "..." : line;
+                    if (errorHighlights.length() + candidate.length() + 1 > middleBudget) {
+                        break;
+                    }
+                    errorHighlights.append(candidate).append("\n");
+                }
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(head).append("\n... (saída intermediária truncada — ")
+                .append(middle.length()).append(" caracteres omitidos");
+        if (errorHighlights.length() > 0) {
+            sb.append("; linhas de erro/resumo preservadas abaixo) ...\n")
+                    .append(errorHighlights.toString().trim())
+                    .append("\n... (final da saída) ...\n");
+        } else {
+            sb.append(") ...\n");
+        }
+        sb.append(tail);
+        return sb.toString();
+    }
+
+    private boolean isHighSignalLogLine(String line) {
+        if (line == null || line.isBlank()) {
+            return false;
+        }
+        return line.contains("[ERROR]")
+                || line.contains("FAILURE")
+                || line.contains("BUILD FAILURE")
+                || line.contains("Exception")
+                || line.contains("Caused by:")
+                || line.contains("Tests run:")
+                || line.contains("AssertionError");
+    }
+
+    private boolean isBackgroundRunCommand(String rawArgs, String output) {
+        if (rawArgs != null && !rawArgs.isBlank()) {
+            try {
+                JsonNode node = objectMapper.readTree(rawArgs);
+                if (node.path("background").asBoolean(false)) {
+                    return true;
+                }
+            } catch (JacksonException ignored) {
+                // Fall back to output marker check.
+            }
+        }
+        return output != null && (output.contains("[AUTO-BACKGROUND]")
+                || output.contains("[BACKGROUND]")
+                || output.contains("process_id: bg-"));
     }
 
     void setSessionStatus(AgentSession session, AgentSession.Status status) {
