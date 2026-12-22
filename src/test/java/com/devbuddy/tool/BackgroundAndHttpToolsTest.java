@@ -124,6 +124,13 @@ class BackgroundAndHttpToolsTest {
             );
             assertThat(blocked.success()).isFalse();
             assertThat(blocked.output()).contains("permite apenas hosts locais");
+
+            ToolResult blockedProtectedPort = tool.execute(
+                    objectMapper.readTree("{\"url\":\"http://127.0.0.1:8080/api/system/status\"}"),
+                    ctx
+            );
+            assertThat(blockedProtectedPort.success()).isFalse();
+            assertThat(blockedProtectedPort.output()).contains("BLOQUEADO").contains("8080");
         } finally {
             server.stop(0);
         }

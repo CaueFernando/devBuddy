@@ -1,6 +1,7 @@
 package com.devbuddy.api;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -8,8 +9,14 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -93,5 +100,69 @@ class SessionControllerTest {
 
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + defaultId));
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + legacyId));
+    }
+
+    @Test
+    void getSessionSpecReturnsStructuredSpecPayload() throws Exception {
+        String createdJson = mockMvc.perform(post("/api/sessions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"spec-test\"}"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String sessionId = new tools.jackson.databind.ObjectMapper().readTree(createdJson).path("id").asString();
+
+        try {
+            mockMvc.perform(get("/api/sessions/" + sessionId + "/spec")
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.requirements").isArray())
+                    .andExpect(jsonPath("$.milestones").isArray())
+                    .andExpect(jsonPath("$.specApproved").value(false));
+        } finally {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + sessionId));
+        }
+    }
+
+    @Test
+    void projectContextEndpointsReadAndPersistProjectMd(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("README.md"), "# Demo App\n", StandardCharsets.UTF_8);
+        String body = new tools.jackson.databind.ObjectMapper().writeValueAsString(
+                java.util.Map.of("title", "ctx-test", "workspacePath", tempDir.toString()));
+        String createdJson = mockMvc.perform(post("/api/sessions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String sessionId = new tools.jackson.databind.ObjectMapper().readTree(createdJson).path("id").asString();
+
+        try {
+            mockMvc.perform(get("/api/sessions/" + sessionId + "/project-context")
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.filePath").value(".devbuddy/project.md"))
+                    .andExpect(jsonPath("$.workspaceSnapshot").value(org.hamcrest.Matchers.containsString("README.md")));
+
+            String putBody = new tools.jackson.databind.ObjectMapper().writeValueAsString(
+                    java.util.Map.of("content", "# Projeto JSnes\nSempre preservar suporte a gamepad."));
+            mockMvc.perform(put("/api/sessions/" + sessionId + "/project-context")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(putBody))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.saved").value(true))
+                    .andExpect(jsonPath("$.projectDoc").value(org.hamcrest.Matchers.containsString("Projeto JSnes")))
+                    .andExpect(jsonPath("$.workspaceSnapshot").value(org.hamcrest.Matchers.containsString("Projeto JSnes")));
+
+            Path savedFile = tempDir.resolve(".devbuddy/project.md");
+            assertThat(Files.exists(savedFile)).isTrue();
+            assertThat(Files.readString(savedFile, StandardCharsets.UTF_8)).contains("Projeto JSnes");
+
+            mockMvc.perform(get("/api/sessions/" + sessionId + "/spec")
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.projectDoc").value(org.hamcrest.Matchers.containsString("Projeto JSnes")))
+                    .andExpect(jsonPath("$.workspaceSnapshot").value(org.hamcrest.Matchers.containsString(".devbuddy/project.md")));
+        } finally {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/sessions/" + sessionId));
+        }
     }
 }

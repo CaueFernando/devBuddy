@@ -59,17 +59,24 @@ public class DevBuddyProperties {
      */
     @Data
     public static class Goal {
-        private int maxIterationsPerMilestone = 40;
+        private int maxIterationsPerMilestone = 0;
         private int maxAttemptsPerMilestone = 2;
         private int maxReviewRounds = 1;
         private int maxFinalReplanCycles = 2;
         private int orchestratorCheckInInterval = 0;
         private boolean reviewOnlyAtEnd = false;
         private boolean autoGitCheckpoints = true;
+        private boolean autoRollbackOnFailure = false;
         private boolean autoApproveInGoalMode = true;
         private int userInteractionTimeoutSeconds = -1;
         private boolean enablePrePlanClarification = false;
         private boolean enableDesignerReview = false;
+        private boolean enableIntentRouting = false;
+        private boolean enableSpecApprovalGate = false;
+        private boolean strictArchitectJson = false;
+        private int defaultTaskMaxIterations = 0;
+        private boolean enableMultiStageSpec = false;
+        private boolean enableGlobalFinalReview = false;
     }
 
     /**
@@ -79,6 +86,7 @@ public class DevBuddyProperties {
     public static class Storage {
         private String sessionsDir = "data/sessions";
         private String skillsDir = "skills";
+        private java.util.List<String> extraSkillsDirs = new java.util.ArrayList<>();
         private String settingsFile = "data/settings.json";
     }
 
@@ -127,7 +135,7 @@ public class DevBuddyProperties {
     public static class Browser {
         private boolean autoOpen = true;
         private String executablePath = "";
-        private int inspectionTimeoutSeconds = 20;
+        private int inspectionTimeoutSeconds = 35;
         private int defaultViewportWidth = 1280;
         private int defaultViewportHeight = 800;
     }

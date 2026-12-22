@@ -40,6 +40,14 @@ public class OperationClassifier {
                 String lineRange = formatLineRange(args);
                 yield OperationInfo.of(OperationCategory.INSPECTING, "Lendo " + path + lineRange);
             }
+            case "read_skill" -> {
+                String skillId = text(args, "skill_id", "skill");
+                String file = text(args, "file", "");
+                String detail = file.isEmpty()
+                        ? "Carregando skill " + skillId
+                        : "Carregando skill " + skillId + " (" + file + ")";
+                yield OperationInfo.of(OperationCategory.INSPECTING, detail);
+            }
             case "search_files" -> {
                 String query = truncate(text(args, "query", ""), 50);
                 String detail = query.isEmpty()

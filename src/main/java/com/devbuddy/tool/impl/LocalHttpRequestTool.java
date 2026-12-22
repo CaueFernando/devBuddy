@@ -4,6 +4,8 @@ import com.devbuddy.tool.AgentTool;
 import com.devbuddy.tool.ToolContext;
 import com.devbuddy.tool.ToolResult;
 import com.devbuddy.workspace.BrowserInspectionService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 
@@ -32,6 +34,16 @@ public class LocalHttpRequestTool implements AgentTool {
             .connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
+    private final int protectedPort;
+
+    public LocalHttpRequestTool() {
+        this(8080);
+    }
+
+    @Autowired
+    public LocalHttpRequestTool(@Value("${server.port:8080}") int serverPort) {
+        this.protectedPort = serverPort > 0 ? serverPort : 8080;
+    }
 
     @Override
     public String getName() {
@@ -109,6 +121,14 @@ public class LocalHttpRequestTool implements AgentTool {
         }
         if (!BrowserInspectionService.isLoopbackHost(uri.getHost())) {
             return ToolResult.error("local_http_request permite apenas hosts locais (localhost / 127.0.0.1 / ::1). Host rejeitado: " + uri.getHost());
+        }
+        int port = uri.getPort() > 0 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
+        if (port == protectedPort) {
+            return ToolResult.error(
+                    "BLOQUEADO: a porta " + protectedPort
+                            + " pertence ao próprio DevBuddy. Execute requisições HTTP contra a porta da aplicação alvo "
+                            + "(ex.: http://localhost:" + (protectedPort + 1) + "/)."
+            );
         }
 
         String method = arguments.path("method").asString("GET").trim().toUpperCase(Locale.ROOT);

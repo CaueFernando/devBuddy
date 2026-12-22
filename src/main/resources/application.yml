@@ -25,7 +25,7 @@ devbuddy:
     connect-timeout-seconds: 15
     request-timeout-seconds: 600
   agent:
-    max-iterations: 100
+    max-iterations: 0
     max-consecutive-errors: 5
     max-subagent-depth: 1
     max-concurrent-gpu-calls: 1
@@ -36,15 +36,24 @@ devbuddy:
     max-review-rounds: 2
     max-final-replan-cycles: 2
     orchestrator-checkin-interval: 0
-    review-only-at-end: true
+    review-only-at-end: false
     auto-git-checkpoints: true
+    auto-rollback-on-failure: false
     auto-approve-in-goal-mode: true
     user-interaction-timeout-seconds: 30
     enable-pre-plan-clarification: true
     enable-designer-review: true
+    enable-intent-routing: true
+    enable-spec-approval-gate: true
+    strict-architect-json: true
+    default-task-max-iterations: 0
+    enable-multi-stage-spec: true
+    enable-global-final-review: true
   storage:
     sessions-dir: data/sessions
     skills-dir: skills
+    extra-skills-dirs:
+      - "C:/AI/SkillsPct/skills/skills"
     settings-file: data/settings.json
   workspace:
     default-path: ${user.dir}
@@ -69,6 +78,6 @@ devbuddy:
   browser:
     auto-open: true
     executable-path: ""
-    inspection-timeout-seconds: 20
+    inspection-timeout-seconds: 35
     default-viewport-width: 1280
     default-viewport-height: 800

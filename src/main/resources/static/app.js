@@ -44,8 +44,7 @@ const state = {
     },
     inferenceHistory: [],
     availableSkills: [],
-    sessionEnabledSkills: null,
-    sessionAutoSkillIds: [],
+    usedSkillIds: new Set(),
     toolCardsById: new Map(),
     subagents: new Map(),
     autoScrollPinned: true,
@@ -95,9 +94,28 @@ const els = {
     sidebarNewProjectBtn: document.getElementById("sidebarNewProjectBtn"),
     sessionList: document.getElementById("sessionList"),
     sessionStatusPill: document.getElementById("sessionStatusPill"),
+    openSpecDocsBtn: document.getElementById("openSpecDocsBtn"),
     planProgressBadge: document.getElementById("planProgressBadge"),
     planList: document.getElementById("planList"),
     resumeGoalBtn: document.getElementById("resumeGoalBtn"),
+    specDocsModal: document.getElementById("specDocsModal"),
+    specTargetPortBadge: document.getElementById("specTargetPortBadge"),
+    closeSpecDocsBtn: document.getElementById("closeSpecDocsBtn"),
+    closeSpecDocsFooterBtn: document.getElementById("closeSpecDocsFooterBtn"),
+    tabSpecProjectBtn: document.getElementById("tabSpecProjectBtn"),
+    tabSpecProductBtn: document.getElementById("tabSpecProductBtn"),
+    tabSpecArchBtn: document.getElementById("tabSpecArchBtn"),
+    tabSpecWireframeBtn: document.getElementById("tabSpecWireframeBtn"),
+    tabSpecRequirementsBtn: document.getElementById("tabSpecRequirementsBtn"),
+    tabSpecProjectPanel: document.getElementById("tabSpecProjectPanel"),
+    tabSpecProductPanel: document.getElementById("tabSpecProductPanel"),
+    tabSpecArchPanel: document.getElementById("tabSpecArchPanel"),
+    tabSpecWireframePanel: document.getElementById("tabSpecWireframePanel"),
+    tabSpecRequirementsPanel: document.getElementById("tabSpecRequirementsPanel"),
+    projectSnapshotPreview: document.getElementById("projectSnapshotPreview"),
+    projectContextTextarea: document.getElementById("projectContextTextarea"),
+    saveProjectContextBtn: document.getElementById("saveProjectContextBtn"),
+    projectContextSaveStatus: document.getElementById("projectContextSaveStatus"),
     inferenceTotalBadge: document.getElementById("inferenceTotalBadge"),
     orchestratorInferenceCount: document.getElementById("orchestratorInferenceCount"),
     orchestratorInferenceMeta: document.getElementById("orchestratorInferenceMeta"),
@@ -110,8 +128,7 @@ const els = {
     coderRatioBar: document.getElementById("coderRatioBar"),
     inferenceHistoryList: document.getElementById("inferenceHistoryList"),
     skillsList: document.getElementById("skillsList"),
-    skillsModeBadge: document.getElementById("skillsModeBadge"),
-    resetSkillsAutoBtn: document.getElementById("resetSkillsAutoBtn"),
+    skillsCountBadge: document.getElementById("skillsCountBadge"),
     subagentList: document.getElementById("subagentList"),
     timeline: document.getElementById("timeline"),
     scrollBottomBtn: document.getElementById("scrollBottomBtn"),
@@ -228,6 +245,34 @@ function bindEvents() {
     els.stopBtn.addEventListener("click", cancelActiveRun);
     els.compactBtn.addEventListener("click", compactActiveSession);
     els.resumeGoalBtn.addEventListener("click", resumeActiveGoal);
+    if (els.openSpecDocsBtn) els.openSpecDocsBtn.addEventListener("click", () => openSpecDocsModal());
+    if (els.closeSpecDocsBtn) els.closeSpecDocsBtn.addEventListener("click", closeSpecDocsModal);
+    if (els.closeSpecDocsFooterBtn) els.closeSpecDocsFooterBtn.addEventListener("click", closeSpecDocsModal);
+    if (els.tabSpecProjectBtn) els.tabSpecProjectBtn.addEventListener("click", () => setSpecDocsTab("project"));
+    if (els.tabSpecProductBtn) els.tabSpecProductBtn.addEventListener("click", () => setSpecDocsTab("product"));
+    if (els.tabSpecArchBtn) els.tabSpecArchBtn.addEventListener("click", () => setSpecDocsTab("arch"));
+    if (els.tabSpecWireframeBtn) els.tabSpecWireframeBtn.addEventListener("click", () => setSpecDocsTab("wireframe"));
+    if (els.tabSpecRequirementsBtn) els.tabSpecRequirementsBtn.addEventListener("click", () => setSpecDocsTab("requirements"));
+    if (els.saveProjectContextBtn) els.saveProjectContextBtn.addEventListener("click", saveProjectContext);
+    if (els.workspaceDisplayBadge) {
+        const openProjectCtx = () => {
+            if (state.activeSessionId && state.currentWorkspacePath) {
+                openSpecDocsModal("project");
+            }
+        };
+        els.workspaceDisplayBadge.addEventListener("click", openProjectCtx);
+        els.workspaceDisplayBadge.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                openProjectCtx();
+            }
+        });
+    }
+    if (els.specDocsModal) {
+        els.specDocsModal.addEventListener("click", (e) => {
+            if (e.target === els.specDocsModal) closeSpecDocsModal();
+        });
+    }
 
     els.promptInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
@@ -292,9 +337,6 @@ function bindEvents() {
     els.modelSelect.addEventListener("change", syncSessionConfig);
     els.plannerModelSelect.addEventListener("change", syncSessionConfig);
     if (els.reviewerModelSelect) els.reviewerModelSelect.addEventListener("change", syncSessionConfig);
-    if (els.resetSkillsAutoBtn) {
-        els.resetSkillsAutoBtn.addEventListener("click", () => patchActiveSession({ resetSkillsAuto: true }));
-    }
     els.modeSelect.addEventListener("change", syncSessionConfig);
     els.autoApproveWrites.addEventListener("change", syncSessionConfig);
     els.autoApproveCommands.addEventListener("change", syncSessionConfig);
@@ -439,6 +481,8 @@ function bindEvents() {
         if (e.key === "Escape") {
             if (!els.imageLightbox.classList.contains("hidden")) {
                 closeLightbox();
+            } else if (els.specDocsModal && !els.specDocsModal.classList.contains("hidden")) {
+                closeSpecDocsModal();
             } else if (!els.folderModal.classList.contains("hidden")) {
                 closeFolderPicker();
             } else if (!els.contextSettingsModal.classList.contains("hidden")) {
@@ -635,13 +679,16 @@ async function selectSession(id) {
     resetStreamingBuffers();
     state.toolCardsById.clear();
     state.subagents.clear();
+    state.usedSkillIds.clear();
     state.inferenceHistory = [];
     renderSubagents();
+    renderSkillsPanel();
     renderSessionList();
 
     const data = await api(`/api/sessions/${id}`);
     state.activeGoalState = data.goalState || data.session?.goalState || null;
     applySessionSummary(data.session);
+    updateSpecDocsButton();
     renderPlan(data.plan || []);
     updateResumeGoalButton(data.session?.status || "IDLE");
 
@@ -716,9 +763,6 @@ function applySessionSummary(s) {
     els.autoApproveWrites.checked = !!s.autoApproveWrites;
     els.autoApproveCommands.checked = !!s.autoApproveCommands;
     els.webAccessEnabled.checked = s.webAccessEnabled !== false;
-    state.sessionEnabledSkills = Array.isArray(s.enabledSkills) ? [...s.enabledSkills] : null;
-    state.sessionAutoSkillIds = Array.isArray(s.autoSkillIds) ? [...s.autoSkillIds] : [];
-    renderSkillsPanel();
     syncTogglePills();
 
     updateStatusUI(s.status || "IDLE");
@@ -735,6 +779,7 @@ function applySessionSummary(s) {
     if (s.goalState !== undefined) {
         state.activeGoalState = s.goalState;
     }
+    updateSpecDocsButton();
     updateResumeGoalButton(s.status || "IDLE");
 }
 
@@ -916,15 +961,12 @@ async function saveContextSettings() {
         }
         updateTokenMeter(state.lastPromptTokens, state.contextWindowTokens);
         closeContextSettingsModal();
-        const iterLabel = updated.maxIterationsPerMilestone <= 0
-            ? "∞ (ilimitado)"
-            : `${updated.maxIterationsPerMilestone} iterações`;
         const checkInLabel = updated.orchestratorCheckInInterval <= 0
             ? "check-in desativado"
             : `check-in a cada ${updated.orchestratorCheckInInterval} it.`;
         appendNotice(
             "info",
-            `Configurações salvas: ${updated.contextWindowTokens.toLocaleString("pt-BR")} tokens (${Math.round(updated.compactThresholdRatio * 100)}%), marco em ${iterLabel}, ${checkInLabel}.`
+            `Configurações salvas: ${updated.contextWindowTokens.toLocaleString("pt-BR")} tokens (${Math.round(updated.compactThresholdRatio * 100)}%), ${checkInLabel}.`
         );
     } catch (err) {
         els.contextSettingsError.textContent = err.message;
@@ -959,14 +1001,8 @@ function renderSessionList() {
 
 function renderPlan(steps) {
     els.planList.innerHTML = "";
-    if (!steps || steps.length === 0) {
-        els.planProgressBadge.classList.add("hidden");
-        els.planList.innerHTML = `<div class="empty-hint">Nenhuma etapa planejada ainda.</div>`;
-        return;
-    }
-    const doneCount = steps.filter(s => s.status === "done").length;
-    els.planProgressBadge.textContent = `${doneCount}/${steps.length}`;
-    els.planProgressBadge.classList.remove("hidden");
+    const reqs = Array.isArray(state.activeGoalState?.requirements) ? state.activeGoalState.requirements : [];
+    const goalTasks = Array.isArray(state.activeGoalState?.milestones) ? state.activeGoalState.milestones : [];
 
     const icons = {
         pending: "⬜",
@@ -976,6 +1012,52 @@ function renderPlan(steps) {
         failed: "❌",
         skipped: "⏭️"
     };
+
+    if (reqs.length > 0 && goalTasks.length > 0) {
+        const doneCount = goalTasks.filter(t => t.status === "done").length;
+        els.planProgressBadge.textContent = `${doneCount}/${goalTasks.length}`;
+        els.planProgressBadge.classList.remove("hidden");
+        for (const req of reqs) {
+            const group = document.createElement("div");
+            group.className = "plan-req-group";
+            const reqStatus = req.status || "pending";
+            const header = document.createElement("div");
+            header.className = "plan-req-header";
+            header.innerHTML = `<span>${icons[reqStatus] || "⬜"}</span><span class="plan-req-id">${escapeHtml(req.id || "REQ")}</span><span>${escapeHtml(req.title || "")}</span>`;
+            group.appendChild(header);
+
+            const tasksWrap = document.createElement("div");
+            tasksWrap.className = "plan-req-tasks";
+            const tasksForReq = goalTasks.filter(t => t.requirementId === req.id);
+            for (const task of tasksForReq) {
+                const tStatus = task.status || "pending";
+                const row = document.createElement("div");
+                row.className = `plan-task-item ${tStatus}`;
+                const filesHint = Array.isArray(task.targetFiles) && task.targetFiles.length > 0
+                    ? `Arquivos: ${task.targetFiles.join(", ")}`
+                    : "";
+                if (filesHint) row.title = filesHint;
+                const commitChip = task.checkpointHash
+                    ? `<span class="plan-commit-chip">${escapeHtml(task.checkpointHash)}</span>`
+                    : "";
+                row.innerHTML = `<span>${icons[tStatus] || "⬜"}</span><span class="plan-task-id">${escapeHtml(task.id || "")}</span><span>${escapeHtml(task.title || "")}${commitChip}</span>`;
+                tasksWrap.appendChild(row);
+            }
+            group.appendChild(tasksWrap);
+            els.planList.appendChild(group);
+        }
+        return;
+    }
+
+    if (!steps || steps.length === 0) {
+        els.planProgressBadge.classList.add("hidden");
+        els.planList.innerHTML = `<div class="empty-hint">Nenhuma etapa planejada ainda.</div>`;
+        return;
+    }
+    const doneCount = steps.filter(s => s.status === "done").length;
+    els.planProgressBadge.textContent = `${doneCount}/${steps.length}`;
+    els.planProgressBadge.classList.remove("hidden");
+
     for (const step of steps) {
         const status = step.status || "pending";
         const row = document.createElement("div");
@@ -987,6 +1069,231 @@ function renderPlan(steps) {
             row.innerHTML = `<span>${icons[status] || "⬜"}</span><span>${escapeHtml(step.title)}</span>`;
         }
         els.planList.appendChild(row);
+    }
+}
+
+function updateSpecDocsButton() {
+    if (!els.openSpecDocsBtn) return;
+    const g = state.activeGoalState;
+    const hasSpec = !!g && (
+        Boolean(g.productDoc)
+        || Boolean(g.architectureDoc)
+        || Boolean(g.wireframeDoc)
+        || Boolean(g.requirementsDoc)
+        || (Array.isArray(g.requirements) && g.requirements.length > 0)
+    );
+    const hasWorkspace = Boolean(state.currentWorkspacePath);
+    els.openSpecDocsBtn.classList.toggle("hidden", !hasSpec && !hasWorkspace);
+    els.openSpecDocsBtn.textContent = hasSpec ? "📄 Spec" : "📁 Projeto";
+    els.openSpecDocsBtn.title = hasSpec
+        ? "Ver Projeto, Arquitetura, Wireframes e Requisitos"
+        : "Ver e editar o contexto do projeto (.devbuddy/project.md)";
+}
+
+function setSpecDocsTab(tab) {
+    const isProj = tab === "project";
+    const isProd = tab === "product";
+    const isArch = tab === "arch";
+    const isWf = tab === "wireframe";
+    const isReq = tab === "requirements";
+    if (els.tabSpecProjectBtn) {
+        els.tabSpecProjectBtn.classList.toggle("active", isProj);
+        els.tabSpecProjectBtn.setAttribute("aria-selected", String(isProj));
+    }
+    if (els.tabSpecProductBtn) {
+        els.tabSpecProductBtn.classList.toggle("active", isProd);
+        els.tabSpecProductBtn.setAttribute("aria-selected", String(isProd));
+    }
+    if (els.tabSpecArchBtn) {
+        els.tabSpecArchBtn.classList.toggle("active", isArch);
+        els.tabSpecArchBtn.setAttribute("aria-selected", String(isArch));
+    }
+    if (els.tabSpecWireframeBtn) {
+        els.tabSpecWireframeBtn.classList.toggle("active", isWf);
+        els.tabSpecWireframeBtn.setAttribute("aria-selected", String(isWf));
+    }
+    if (els.tabSpecRequirementsBtn) {
+        els.tabSpecRequirementsBtn.classList.toggle("active", isReq);
+        els.tabSpecRequirementsBtn.setAttribute("aria-selected", String(isReq));
+    }
+    if (els.tabSpecProjectPanel) els.tabSpecProjectPanel.classList.toggle("hidden", !isProj);
+    if (els.tabSpecProductPanel) els.tabSpecProductPanel.classList.toggle("hidden", !isProd);
+    if (els.tabSpecArchPanel) els.tabSpecArchPanel.classList.toggle("hidden", !isArch);
+    if (els.tabSpecWireframePanel) els.tabSpecWireframePanel.classList.toggle("hidden", !isWf);
+    if (els.tabSpecRequirementsPanel) els.tabSpecRequirementsPanel.classList.toggle("hidden", !isReq);
+}
+
+async function openSpecDocsModal(preferredTab) {
+    if (!els.specDocsModal || !state.activeSessionId) return;
+    let spec = state.activeGoalState || {};
+    try {
+        spec = await api(`/api/sessions/${state.activeSessionId}/spec`);
+    } catch {
+        // Fallback to cached activeGoalState.
+    }
+    renderSpecDocsModal(spec);
+    if (els.projectContextSaveStatus) {
+        els.projectContextSaveStatus.textContent = "";
+    }
+    const hasArchOrReq = Boolean(spec?.architectureDoc)
+        || Boolean(spec?.architectureContract)
+        || (Array.isArray(spec?.requirements) && spec.requirements.length > 0);
+    setSpecDocsTab(preferredTab || (hasArchOrReq ? "arch" : "project"));
+    els.specDocsModal.classList.remove("hidden");
+}
+
+async function saveProjectContext() {
+    if (!state.activeSessionId || !els.projectContextTextarea) return;
+    if (els.saveProjectContextBtn) els.saveProjectContextBtn.disabled = true;
+    if (els.projectContextSaveStatus) {
+        els.projectContextSaveStatus.textContent = "Salvando...";
+    }
+    try {
+        const res = await api(`/api/sessions/${state.activeSessionId}/project-context`, {
+            method: "PUT",
+            body: JSON.stringify({ content: els.projectContextTextarea.value })
+        });
+        if (els.projectSnapshotPreview) {
+            els.projectSnapshotPreview.textContent = res?.workspaceSnapshot || "(workspace sem contexto detectado)";
+        }
+        if (els.projectContextSaveStatus) {
+            els.projectContextSaveStatus.textContent = "Salvo em .devbuddy/project.md ✓";
+        }
+    } catch (err) {
+        if (els.projectContextSaveStatus) {
+            els.projectContextSaveStatus.textContent = "Erro ao salvar: " + err.message;
+        }
+    } finally {
+        if (els.saveProjectContextBtn) els.saveProjectContextBtn.disabled = false;
+    }
+}
+
+function closeSpecDocsModal() {
+    if (els.specDocsModal) els.specDocsModal.classList.add("hidden");
+}
+
+function renderSpecDocsModal(spec) {
+    if (els.projectSnapshotPreview) {
+        els.projectSnapshotPreview.textContent = spec?.workspaceSnapshot || "(workspace sem contexto detectado)";
+    }
+    if (els.projectContextTextarea) {
+        els.projectContextTextarea.value = spec?.projectDoc || "";
+    }
+    if (els.specTargetPortBadge) {
+        if (spec?.targetPort) {
+            els.specTargetPortBadge.textContent = `Porta :${spec.targetPort}`;
+            els.specTargetPortBadge.classList.remove("hidden");
+        } else {
+            els.specTargetPortBadge.classList.add("hidden");
+        }
+    }
+    if (els.tabSpecProductPanel) {
+        const prodMd = spec?.productDoc || "_Nenhum documento de produto gerado para esta sessão (usado em projetos novos)._";
+        els.tabSpecProductPanel.innerHTML = renderMarkdown(prodMd);
+        wireCopyButtons(els.tabSpecProductPanel);
+    }
+    if (els.tabSpecArchPanel) {
+        const archMd = spec?.architectureDoc || spec?.architectureContract || "_Nenhuma documentação arquitetural gerada ainda._";
+        els.tabSpecArchPanel.innerHTML = renderMarkdown(archMd);
+        wireCopyButtons(els.tabSpecArchPanel);
+        renderMermaidBlocks(els.tabSpecArchPanel);
+    }
+    if (els.tabSpecWireframePanel) {
+        const wfMd = spec?.wireframeDoc || (spec?.uiSpec ? `# Direção Visual\n\n${spec.uiSpec}` : "_Nenhum wireframe gerado para esta sessão._");
+        els.tabSpecWireframePanel.innerHTML = renderMarkdown(wfMd);
+        wireCopyButtons(els.tabSpecWireframePanel);
+    }
+    if (els.tabSpecRequirementsPanel) {
+        const reqs = Array.isArray(spec?.requirements) ? spec.requirements : [];
+        const tasks = Array.isArray(spec?.milestones) ? spec.milestones : [];
+        if (reqs.length === 0) {
+            els.tabSpecRequirementsPanel.innerHTML = renderMarkdown(spec?.requirementsDoc || "_Nenhum requisito estruturado ainda._");
+            wireCopyButtons(els.tabSpecRequirementsPanel);
+            return;
+        }
+        const statusIcon = { pending: "⬜", in_progress: "⏳", reviewing: "🔎", done: "✅", failed: "❌", skipped: "⏭️" };
+        const statusLabel = { pending: "Pendente", in_progress: "Em andamento", reviewing: "Revisão", done: "Concluído", failed: "Falhou", skipped: "Pulado" };
+        const doneTasks = tasks.filter(t => t.status === "done").length;
+        const doneReqs = reqs.filter(r => r.status === "done").length;
+        const summaryHtml = `
+            <div class="spec-req-summary-bar">
+                <span><strong>${reqs.length}</strong> requisito(s) (${doneReqs} concluído(s))</span>
+                <span>•</span>
+                <span><strong>${doneTasks}/${tasks.length}</strong> atividade(s) concluída(s)</span>
+            </div>`;
+        const contractHtml = spec?.architectureContract
+            ? `<details class="project-snapshot-details" style="margin-bottom: 12px;">
+                    <summary>📄 Contrato Arquitetural</summary>
+                    <pre class="project-snapshot-pre">${escapeHtml(spec.architectureContract)}</pre>
+               </details>`
+            : "";
+        const reqCardsHtml = reqs.map((req) => {
+            const reqStatus = req.status || "pending";
+            const reqTasks = tasks.filter(t => t.requirementId === req.id);
+            const tasksHtml = reqTasks.map((t) => {
+                const tStatus = t.status || "pending";
+                const files = Array.isArray(t.targetFiles) && t.targetFiles.length > 0
+                    ? `<div class="spec-file-chips">${t.targetFiles.map(f => `<span class="spec-file-chip">${escapeHtml(f)}</span>`).join("")}</div>`
+                    : "";
+                const commitChip = t.checkpointHash
+                    ? `<span class="plan-commit-chip">${escapeHtml(t.checkpointHash)}</span>`
+                    : "";
+                const techSpec = t.technicalSpec
+                    ? `<div class="spec-task-detail">${renderMarkdown(t.technicalSpec)}</div>`
+                    : "";
+                const acceptance = t.acceptanceCriteria
+                    ? `<div class="field-hint"><strong>Aceite:</strong> ${escapeHtml(t.acceptanceCriteria)}</div>`
+                    : "";
+                return `<div class="spec-task-row">
+                    <div class="spec-task-header">
+                        <strong>${statusIcon[tStatus] || "⬜"} ${escapeHtml(t.id || "")} — ${escapeHtml(t.title || "")} ${commitChip}</strong>
+                        <span class="spec-status-pill ${escapeHtml(tStatus)}">${escapeHtml(statusLabel[tStatus] || tStatus)}</span>
+                    </div>
+                    ${t.objective ? `<div class="field-hint">${escapeHtml(t.objective)}</div>` : ""}
+                    ${techSpec}
+                    ${acceptance}
+                    ${t.verificationCommand ? `<div class="field-hint">Verificação: <code>${escapeHtml(t.verificationCommand)}</code></div>` : ""}
+                    ${files}
+                </div>`;
+            }).join("");
+            const qaNotes = req.reviewNotes
+                ? `<details class="spec-qa-details"><summary>🔎 Notas de QA</summary><div class="md-body">${renderMarkdown(req.reviewNotes)}</div></details>`
+                : "";
+            return `<div class="spec-req-card">
+                <div class="spec-req-card-header">
+                    <div><span class="plan-req-id">${escapeHtml(req.id || "REQ")}</span> <strong>${escapeHtml(req.title || "")}</strong></div>
+                    <span class="spec-status-pill ${escapeHtml(reqStatus)}">${statusIcon[reqStatus] || "⬜"} ${escapeHtml(statusLabel[reqStatus] || reqStatus)}</span>
+                </div>
+                ${req.description ? `<p class="spec-req-desc">${escapeHtml(req.description)}</p>` : ""}
+                ${req.acceptanceCriteria ? `<div class="field-hint" style="margin-bottom: 6px;"><strong>Aceite do requisito:</strong> ${escapeHtml(req.acceptanceCriteria)}</div>` : ""}
+                ${tasksHtml}
+                ${qaNotes}
+            </div>`;
+        }).join("");
+        els.tabSpecRequirementsPanel.innerHTML = summaryHtml + contractHtml + reqCardsHtml;
+        wireCopyButtons(els.tabSpecRequirementsPanel);
+    }
+}
+
+async function renderMermaidBlocks(container) {
+    if (!container || typeof window.mermaid === "undefined") return;
+    try {
+        window.mermaid.initialize({ startOnLoad: false, theme: "dark" });
+        const codeBlocks = container.querySelectorAll("pre code.language-mermaid");
+        let idx = 0;
+        for (const codeEl of codeBlocks) {
+            const target = codeEl.closest(".code-block-wrap") || codeEl.closest("pre");
+            const source = codeEl.textContent || "";
+            if (!target || !source.trim()) continue;
+            const id = `devbuddy-mermaid-${Date.now()}-${idx++}`;
+            const { svg } = await window.mermaid.render(id, source);
+            const wrap = document.createElement("div");
+            wrap.className = "mermaid-render";
+            wrap.innerHTML = svg;
+            target.replaceWith(wrap);
+        }
+    } catch {
+        // Keep original code block if Mermaid CDN fails or diagram syntax is invalid.
     }
 }
 
@@ -1004,67 +1311,52 @@ function renderSkillsPanel() {
     if (!els.skillsList) return;
     els.skillsList.innerHTML = "";
     const skills = state.availableSkills || [];
-    const isManual = Array.isArray(state.sessionEnabledSkills);
-    if (els.skillsModeBadge) {
-        els.skillsModeBadge.textContent = isManual
-            ? `${state.sessionEnabledSkills.length}/${skills.length}`
-            : "auto";
-    }
-    if (els.resetSkillsAutoBtn) {
-        els.resetSkillsAutoBtn.classList.toggle("hidden", !isManual);
+    if (els.skillsCountBadge) {
+        els.skillsCountBadge.textContent = String(skills.length);
     }
 
     if (skills.length === 0) {
-        els.skillsList.innerHTML = `<div class="empty-hint">Nenhuma skill em skills/.</div>`;
+        els.skillsList.innerHTML = `<div class="empty-hint">Nenhuma skill carregada.</div>`;
         return;
     }
 
-    const activeSet = new Set(
-        (isManual ? state.sessionEnabledSkills : state.sessionAutoSkillIds)
-            .map(id => String(id).toLowerCase())
-    );
-
     for (const skill of skills) {
-        const idLower = String(skill.id).toLowerCase();
-        const checked = activeSet.has(idLower);
+        const idLower = String(skill.id || "").toLowerCase();
+        const isUsed = state.usedSkillIds.has(idLower);
 
-        const row = document.createElement("label");
-        row.className = "skill-toggle-row" + (!isManual ? " is-auto" : "");
-        row.title = isManual
-            ? `Skill: ${skill.id}.md (clique para ativar/desativar nesta sessão)`
-            : `Skill: ${skill.id}.md (modo automático — clique para fixar manualmente)`;
+        const row = document.createElement("div");
+        row.className = "skill-catalog-row" + (isUsed ? " is-used" : "");
+        const tooltipParts = [skill.title || skill.id];
+        if (skill.description) tooltipParts.push(skill.description);
+        row.title = tooltipParts.join("\n");
 
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = checked;
-        checkbox.addEventListener("change", () => {
-            const base = isManual ? [...state.sessionEnabledSkills] : [...state.sessionAutoSkillIds];
-            const nextSet = new Set(base.filter(Boolean));
-            if (checkbox.checked) {
-                nextSet.add(skill.id);
-            } else {
-                for (const item of [...nextSet]) {
-                    if (String(item).toLowerCase() === idLower) {
-                        nextSet.delete(item);
-                    }
-                }
-            }
-            patchActiveSession({ enabledSkills: [...nextSet] });
-        });
+        const head = document.createElement("div");
+        head.className = "skill-catalog-head";
 
-        const textWrap = document.createElement("span");
-        textWrap.className = "skill-toggle-text";
-        const titleEl = document.createElement("span");
-        titleEl.className = "skill-title-text";
-        titleEl.textContent = skill.title || skill.id;
         const idEl = document.createElement("span");
-        idEl.className = "skill-id-sub";
-        idEl.textContent = `${skill.id}.md`;
-        textWrap.appendChild(titleEl);
-        textWrap.appendChild(idEl);
+        idEl.className = "skill-title-text";
+        idEl.textContent = skill.id;
+        head.appendChild(idEl);
 
-        row.appendChild(checkbox);
-        row.appendChild(textWrap);
+        if (isUsed) {
+            const usedBadge = document.createElement("span");
+            usedBadge.className = "skill-used-badge";
+            usedBadge.textContent = "usada";
+            head.appendChild(usedBadge);
+        } else if (skill.source && skill.source !== "local") {
+            const srcBadge = document.createElement("span");
+            srcBadge.className = "skill-source-tag";
+            srcBadge.textContent = skill.source;
+            head.appendChild(srcBadge);
+        }
+
+        row.appendChild(head);
+        if (skill.title && skill.title !== skill.id) {
+            const subEl = document.createElement("span");
+            subEl.className = "skill-id-sub";
+            subEl.textContent = skill.title;
+            row.appendChild(subEl);
+        }
         els.skillsList.appendChild(row);
     }
 }
@@ -1103,6 +1395,8 @@ function connectEventStream(sessionId) {
         "tool_started",
         "tool_finished",
         "plan_updated",
+        "intent_routed",
+        "spec_updated",
         "goal_updated",
         "goal_replanned",
         "goal_rollback",
@@ -1382,6 +1676,18 @@ function handleAgentEvent(ev, isReplay) {
         case "tool_started":
             flushActiveTypewriter();
             clearGenerationProgress();
+            if (d.toolName === "read_skill" && d.arguments) {
+                try {
+                    const parsed = typeof d.arguments === "string" ? JSON.parse(d.arguments) : d.arguments;
+                    const sid = String(parsed?.skill_id || "").trim().toLowerCase();
+                    if (sid && !state.usedSkillIds.has(sid)) {
+                        state.usedSkillIds.add(sid);
+                        renderSkillsPanel();
+                    }
+                } catch {
+                    // Ignore malformed tool args JSON.
+                }
+            }
             createOrUpdateToolCard(ev.agentName, d.toolCallId, d.toolName, d.arguments, d, null);
             shouldScroll = true;
             break;
@@ -1395,8 +1701,36 @@ function handleAgentEvent(ev, isReplay) {
             renderPlan(d.steps || []);
             break;
 
+        case "intent_routed": {
+            const labels = {
+                QUESTION: "Dúvida direta",
+                CORRECTION: "Correção de rota",
+                QUICK_TASK: "Tarefa rápida",
+                NEW_PROJECT: "Projeto Novo (PO + Spec)",
+                FEATURE_OR_BUGFIX: "Feature / Correção",
+                PROJECT_OR_FEATURE: "Projeto / Feature"
+            };
+            const label = labels[d.intent] || d.intent || "Triagem";
+            appendNotice("info", `🧭 Triagem [${label}]: ${d.reason || "roteamento concluído"}`);
+            shouldScroll = true;
+            break;
+        }
+
+        case "spec_updated":
+            state.activeGoalState = {
+                ...(state.activeGoalState || {}),
+                ...d
+            };
+            updateSpecDocsButton();
+            renderPlan(state.activeGoalState.milestones || []);
+            break;
+
         case "goal_updated":
             state.activeGoalState = d.goalState || null;
+            updateSpecDocsButton();
+            if (Array.isArray(state.activeGoalState?.requirements) && state.activeGoalState.requirements.length > 0) {
+                renderPlan(state.activeGoalState.milestones || []);
+            }
             updateResumeGoalButton(els.sessionStatusPill.textContent);
             break;
 
@@ -2069,13 +2403,21 @@ function resolveActorMeta(agentName, data) {
 
     let role = explicitRole;
     if (!role) {
-        if (lower === "reviewer-final"
+        if (lower === "router"
+                || lower.startsWith("router-")
+                || lower === "product-owner"
+                || lower.startsWith("product-owner-")
+                || lower === "tech-lead-planner"
+                || lower.startsWith("tech-lead-")
+                || lower === "reviewer-final"
                 || lower.startsWith("reviewer-final-")
+                || lower.startsWith("reviewer-req-")
                 || lower === "architect"
                 || lower.startsWith("architect-")
                 || lower === "planner"
                 || lower.startsWith("planner-")
                 || lower === "orchestrator"
+                || lower === "orchestrator-course-correction"
                 || lower.startsWith("orchestrator-checkin-")
                 || lower.startsWith("orchestrator-rescue-")) {
             role = "ORCHESTRATOR";
@@ -2105,10 +2447,26 @@ function resolveActorMeta(agentName, data) {
             : "role-coder";
 
     let agentLabel = "";
-    if (lower === "architect-visual") {
+    if (lower === "router" || lower.startsWith("router-")) {
+        agentLabel = "Triagem";
+    } else if (lower === "product-owner" || lower.startsWith("product-owner-")) {
+        agentLabel = "PO · Produto";
+    } else if (lower === "architect-design") {
+        agentLabel = "Arquiteto · Design";
+    } else if (lower === "tech-lead-planner" || lower.startsWith("tech-lead-")) {
+        agentLabel = "Tech Lead · Plano";
+    } else if (lower === "orchestrator-course-correction") {
+        agentLabel = "Tech Lead · Correção";
+    } else if (lower === "architect-visual") {
         agentLabel = "Arquiteto · Visual";
     } else if (lower === "architect" || lower.startsWith("architect-")) {
         agentLabel = "Arquiteto";
+    } else if (lower.startsWith("reviewer-req-")) {
+        agentLabel = `QA · ${rawName.slice("reviewer-req-".length).toUpperCase()}`;
+    } else if (lower.startsWith("polish-req-")) {
+        agentLabel = `Ajuste · ${rawName.slice("polish-req-".length).toUpperCase()}`;
+    } else if (lower.startsWith("worker-t-")) {
+        agentLabel = `Dev · ${rawName.slice("worker-".length).toUpperCase()}`;
     } else if (lower === "designer-ux" || lower === "designer" || lower.startsWith("designer-")) {
         agentLabel = "Designer/UX";
     } else if (lower.startsWith("qa-rescue-m")) {
@@ -2557,9 +2915,14 @@ function appendInteractionCard(d, isReplay) {
 
     const stageLabel = d.stage === "visual_review"
         ? "🎨 Avaliação Visual"
-        : d.stage === "escalation"
-            ? "⚠️ Intervenção Necessária"
-            : "💬 Esclarecimento";
+        : d.stage === "spec_approval"
+            ? "📐 Aprovação da Especificação"
+            : d.stage === "escalation"
+                ? "⚠️ Intervenção Necessária"
+                : "💬 Esclarecimento";
+    const openSpecBtnHtml = d.stage === "spec_approval"
+        ? `<div class="interaction-open-spec-row"><button type="button" class="btn btn-secondary btn-sm interaction-open-spec-btn">📄 Abrir Docs &amp; Wireframe</button></div>`
+        : "";
 
     const thumbsHtml = Array.isArray(d.images) && d.images.length > 0
         ? `<div class="interaction-thumbs">${d.images.map((src, i) =>
@@ -2593,6 +2956,7 @@ function appendInteractionCard(d, isReplay) {
             <span class="interaction-title">${escapeHtml(d.title || "Decisão necessária")}</span>
         </div>
         ${d.context ? `<div class="interaction-context">${escapeHtml(d.context)}</div>` : ""}
+        ${openSpecBtnHtml}
         ${thumbsHtml}
         ${d.question ? `<div class="interaction-question">${escapeHtml(d.question)}</div>` : ""}
         ${d.recommendationReason ? `<div class="interaction-reason-hint">💡 ${escapeHtml(d.recommendationReason)}</div>` : ""}
@@ -2608,6 +2972,13 @@ function appendInteractionCard(d, isReplay) {
     card.querySelectorAll(".interaction-thumb").forEach((img) => {
         img.addEventListener("click", () => openLightbox(img.src));
     });
+    const openSpecBtn = card.querySelector(".interaction-open-spec-btn");
+    if (openSpecBtn) {
+        openSpecBtn.addEventListener("click", () => {
+            pauseTimerOnce();
+            openSpecDocsModal();
+        });
+    }
 
     let timerPaused = false;
     const pauseTimerOnce = async () => {
@@ -2776,11 +3147,12 @@ function escapeHtml(str) {
 }
 
 /**
- * Lightweight offline Markdown renderer with safe HTML escaping and copyable code blocks.
+ * Lightweight offline GFM-style Markdown renderer with safe HTML escaping,
+ * tables, blockquotes, horizontal rules, ordered/unordered lists, and copyable code blocks.
  */
 function renderMarkdown(markdown) {
-    const text = String(markdown ?? "");
-    const parts = text.split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
+    const text = String(markdown ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const parts = text.split(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g);
     let html = "";
 
     for (let i = 0; i < parts.length; i += 3) {
@@ -2789,56 +3161,139 @@ function renderMarkdown(markdown) {
             html += renderProse(prose);
         }
         if (i + 2 < parts.length) {
-            const lang = escapeHtml(parts[i + 1] || "code");
-            const code = escapeHtml(parts[i + 2]);
+            const rawLang = (parts[i + 1] || "").trim().toLowerCase();
+            const langLabel = escapeHtml(rawLang || "code");
+            const langClass = rawLang ? ` class="language-${escapeHtml(rawLang)}"` : "";
+            const code = escapeHtml(parts[i + 2].replace(/\n$/, ""));
             html += `
                 <div class="code-block-wrap">
                     <div class="code-block-head">
-                        <span>${lang}</span>
+                        <span>${langLabel}</span>
                         <button type="button" class="code-copy-btn">Copiar</button>
                     </div>
-                    <pre><code>${code}</code></pre>
+                    <pre><code${langClass}>${code}</code></pre>
                 </div>`;
         }
     }
     return html;
 }
 
+function isTableSeparatorLine(line) {
+    const trimmed = String(line ?? "").trim();
+    if (!trimmed.includes("-")) return false;
+    return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed);
+}
+
+function splitTableCells(line) {
+    let trimmed = String(line ?? "").trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map(cell => cell.trim());
+}
+
 function renderProse(prose) {
     const lines = prose.split("\n");
     let out = "";
-    let inList = false;
+    let listTag = null; // "ul" | "ol" | null
 
-    for (const rawLine of lines) {
+    const closeList = () => {
+        if (listTag) {
+            out += `</${listTag}>`;
+            listTag = null;
+        }
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+        const rawLine = lines[i];
+        const trimmed = rawLine.trim();
+
+        // Markdown table: header row with "|" followed by separator row
+        if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+            closeList();
+            const headers = splitTableCells(rawLine);
+            let rowsHtml = "";
+            i += 2; // Skip separator row
+            while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+                const cells = splitTableCells(lines[i]);
+                rowsHtml += "<tr>" + headers.map((_, idx) =>
+                    `<td>${formatInline(escapeHtml(cells[idx] ?? ""))}</td>`
+                ).join("") + "</tr>";
+                i++;
+            }
+            i--; // Loop will increment
+            out += `<div class="md-table-wrap"><table class="md-table"><thead><tr>${
+                headers.map(h => `<th>${formatInline(escapeHtml(h))}</th>`).join("")
+            }</tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+            continue;
+        }
+
+        // Horizontal rule
+        if (/^(\s*[-*_]\s*){3,}$/.test(rawLine) && !/^\s*[-*]\s+\S/.test(rawLine)) {
+            closeList();
+            out += `<hr class="md-hr">`;
+            continue;
+        }
+
+        // Blockquote (group consecutive ">" lines)
+        if (/^\s*>\s?/.test(rawLine)) {
+            closeList();
+            const quoteLines = [];
+            while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+                quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+                i++;
+            }
+            i--;
+            const quoteHtml = quoteLines
+                .map(ql => ql.trim() === "" ? "</p><p>" : formatInline(escapeHtml(ql)))
+                .join("<br>")
+                .replace(/<br><\/p><p><br>/g, "</p><p>");
+            out += `<blockquote class="md-quote"><p>${quoteHtml}</p></blockquote>`;
+            continue;
+        }
+
         const escaped = escapeHtml(rawLine);
-        if (/^###\s+/.test(escaped)) {
-            if (inList) { out += "</ul>"; inList = false; }
+        if (/^####\s+/.test(escaped)) {
+            closeList();
+            out += `<h4>${formatInline(escaped.replace(/^####\s+/, ""))}</h4>`;
+        } else if (/^###\s+/.test(escaped)) {
+            closeList();
             out += `<h3>${formatInline(escaped.replace(/^###\s+/, ""))}</h3>`;
         } else if (/^##\s+/.test(escaped)) {
-            if (inList) { out += "</ul>"; inList = false; }
+            closeList();
             out += `<h2>${formatInline(escaped.replace(/^##\s+/, ""))}</h2>`;
         } else if (/^#\s+/.test(escaped)) {
-            if (inList) { out += "</ul>"; inList = false; }
+            closeList();
             out += `<h1>${formatInline(escaped.replace(/^#\s+/, ""))}</h1>`;
         } else if (/^\s*[-*]\s+/.test(escaped)) {
-            if (!inList) { out += "<ul>"; inList = true; }
+            if (listTag !== "ul") { closeList(); out += "<ul>"; listTag = "ul"; }
             out += `<li>${formatInline(escaped.replace(/^\s*[-*]\s+/, ""))}</li>`;
-        } else if (escaped.trim() === "") {
-            if (inList) { out += "</ul>"; inList = false; }
+        } else if (/^\s*\d+\.\s+/.test(escaped)) {
+            if (listTag !== "ol") { closeList(); out += "<ol>"; listTag = "ol"; }
+            out += `<li>${formatInline(escaped.replace(/^\s*\d+\.\s+/, ""))}</li>`;
+        } else if (trimmed === "") {
+            closeList();
         } else {
-            if (inList) { out += "</ul>"; inList = false; }
+            closeList();
             out += `<p>${formatInline(escaped)}</p>`;
         }
     }
-    if (inList) out += "</ul>";
+    closeList();
     return out;
 }
 
 function formatInline(line) {
-    return line
-        .replace(/`([^`]+)`/g, "<code>$1</code>")
+    // Protect inline code spans from bold/italic transformations.
+    const codeSpans = [];
+    const withPlaceholders = line.replace(/`([^`]+)`/g, (_, code) => {
+        const idx = codeSpans.length;
+        codeSpans.push(`<code>${code}</code>`);
+        return `\u0000CODE${idx}\u0000`;
+    });
+    const formatted = withPlaceholders
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+        .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+    return formatted.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || "");
 }
 
 function wireCopyButtons(container) {

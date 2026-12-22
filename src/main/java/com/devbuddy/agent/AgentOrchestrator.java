@@ -17,6 +17,7 @@ import com.devbuddy.tool.ToolContext;
 import com.devbuddy.tool.ToolRegistry;
 import com.devbuddy.tool.ToolResult;
 import com.devbuddy.workspace.BackgroundProcessManager;
+import com.devbuddy.workspace.WorkspaceContextService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -56,6 +57,7 @@ public class AgentOrchestrator implements SubagentRunner {
     private final ObjectMapper objectMapper;
     private final DevBuddyProperties properties;
     private final BackgroundProcessManager backgroundProcessManager;
+    private final WorkspaceContextService workspaceContextService;
 
     public AgentOrchestrator(
             LlmClient llmClient,
@@ -73,12 +75,33 @@ public class AgentOrchestrator implements SubagentRunner {
         this(
                 llmClient, toolRegistry, eventBusService, approvalService, compactorOrNull(contextCompactor),
                 tokenEstimator, systemPromptBuilder, operationClassifier, skillService,
-                objectMapper, properties, new BackgroundProcessManager()
+                objectMapper, properties, new BackgroundProcessManager(), new WorkspaceContextService()
         );
     }
 
     private static ContextCompactor compactorOrNull(ContextCompactor compactor) {
         return compactor;
+    }
+
+    public AgentOrchestrator(
+            LlmClient llmClient,
+            ToolRegistry toolRegistry,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            ContextCompactor contextCompactor,
+            TokenEstimator tokenEstimator,
+            SystemPromptBuilder systemPromptBuilder,
+            OperationClassifier operationClassifier,
+            SkillService skillService,
+            ObjectMapper objectMapper,
+            DevBuddyProperties properties,
+            BackgroundProcessManager backgroundProcessManager
+    ) {
+        this(
+                llmClient, toolRegistry, eventBusService, approvalService, contextCompactor,
+                tokenEstimator, systemPromptBuilder, operationClassifier, skillService,
+                objectMapper, properties, backgroundProcessManager, new WorkspaceContextService()
+        );
     }
 
     @Autowired
@@ -94,7 +117,8 @@ public class AgentOrchestrator implements SubagentRunner {
             SkillService skillService,
             ObjectMapper objectMapper,
             DevBuddyProperties properties,
-            BackgroundProcessManager backgroundProcessManager
+            BackgroundProcessManager backgroundProcessManager,
+            WorkspaceContextService workspaceContextService
     ) {
         this.llmClient = llmClient;
         this.toolRegistry = toolRegistry;
@@ -110,6 +134,9 @@ public class AgentOrchestrator implements SubagentRunner {
         this.backgroundProcessManager = backgroundProcessManager != null
                 ? backgroundProcessManager
                 : new BackgroundProcessManager();
+        this.workspaceContextService = workspaceContextService != null
+                ? workspaceContextService
+                : new WorkspaceContextService();
     }
 
     public record WorkerOutcome(
@@ -153,13 +180,13 @@ public class AgentOrchestrator implements SubagentRunner {
 
         try {
             String model = resolveModel(session);
-            String skillsBlock = skillService.buildRelevantSkillsBlock(
-                    Path.of(session.getWorkspacePath()).toAbsolutePath().normalize(),
-                    userPrompt,
-                    session.getEnabledSkills()
-            );
+            Path workspaceRoot = Path.of(session.getWorkspacePath()).toAbsolutePath().normalize();
+            String skillsBlock = session.getEnabledSkills() != null
+                    ? skillService.buildRelevantSkillsBlock(workspaceRoot, userPrompt, session.getEnabledSkills())
+                    : skillService.buildAutonomousSkillsBlock(workspaceRoot, userPrompt);
+            String workspaceContextBlock = workspaceContextService.buildWorkspaceContextBlock(workspaceRoot);
             String expectedSystemPrompt = systemPromptBuilder.buildMainPrompt(
-                    session.getMode(), session.getWorkspacePath(), skillsBlock);
+                    session.getMode(), session.getWorkspacePath(), skillsBlock, workspaceContextBlock);
             List<ChatMessage> currentHistory = session.snapshotHistory();
             if (currentHistory.isEmpty()) {
                 session.addMessage(ChatMessage.system(expectedSystemPrompt));
@@ -351,15 +378,63 @@ public class AgentOrchestrator implements SubagentRunner {
                 ? modelOverride.trim()
                 : resolveWorkerModel(session);
         List<ChatMessage> isolatedHistory = new ArrayList<>();
-        isolatedHistory.add(ChatMessage.system(systemPrompt));
-        isolatedHistory.add(ChatMessage.userWithImages(taskPrompt, initialImages));
+        return runWorkerWithHistory(
+                session,
+                agentName,
+                isolatedHistory,
+                systemPrompt,
+                taskPrompt,
+                readOnly,
+                maxIterations,
+                forceAutoApprove,
+                strictTestsRequired,
+                modelOverride,
+                baseUrlOverride,
+                initialImages,
+                cancel
+        );
+    }
+
+    /**
+     * Runs a worker loop appending turns onto {@code sharedHistory} so tasks belonging
+     * to the same Requirement share continuous memory without re-reading the same files.
+     */
+    public WorkerOutcome runWorkerWithHistory(
+            AgentSession session,
+            String agentName,
+            List<ChatMessage> sharedHistory,
+            String systemPrompt,
+            String taskPrompt,
+            boolean readOnly,
+            int maxIterations,
+            boolean forceAutoApprove,
+            boolean strictTestsRequired,
+            String modelOverride,
+            String baseUrlOverride,
+            List<String> initialImages,
+            CancellationToken cancel
+    ) {
+        String model = (modelOverride != null && !modelOverride.isBlank())
+                ? modelOverride.trim()
+                : resolveWorkerModel(session);
+        List<ChatMessage> history = sharedHistory != null ? sharedHistory : new ArrayList<>();
+        if (history.isEmpty()) {
+            history.add(ChatMessage.system(systemPrompt));
+            history.add(ChatMessage.userWithImages(taskPrompt, initialImages));
+        } else {
+            if (initialImages != null && !initialImages.isEmpty()) {
+                history.add(ChatMessage.userWithImages(taskPrompt, initialImages));
+            } else {
+                history.add(ChatMessage.user(taskPrompt));
+            }
+        }
 
         List<ToolSpec> toolSpecs = toolRegistry.getToolSpecs(readOnly, false, session.isWebAccessEnabled(), false);
         Set<String> knownTools = toolRegistry.getToolNames(readOnly, false, session.isWebAccessEnabled(), false);
 
         return executeLoopInternal(
                 session,
-                isolatedHistory,
+                history,
                 false,
                 agentName,
                 1,
@@ -411,10 +486,17 @@ public class AgentOrchestrator implements SubagentRunner {
         boolean anyImagesStripped = false;
         Set<String> modifiedFilesSinceVerify = new LinkedHashSet<>();
         Map<String, Integer> failedCallCounts = new HashMap<>();
+        Map<String, Integer> fileEditCounts = new HashMap<>();
+        int serverStartCount = 0;
         String lastSuccessfulToolSignature = "";
         int consecutiveIdenticalSuccessfulTurns = 0;
         String lastAnswer = "";
         String lastEmittedAssistantText = "";
+
+        boolean isReadOnlyWorker = !isMainSession
+                && !knownTools.contains("write_file")
+                && !knownTools.contains("edit_file")
+                && !knownTools.contains("run_command");
 
         for (int iteration = 1; iteration <= maxIterations; iteration++) {
             cancel.throwIfCancelled();
@@ -443,7 +525,8 @@ public class AgentOrchestrator implements SubagentRunner {
                 );
                 List<ChatMessage> compacted = contextCompactor.compactHistory(session, agentName, workingHistory, model, cancel);
                 if (compacted != null) {
-                    workingHistory = compacted;
+                    workingHistory.clear();
+                    workingHistory.addAll(compacted);
                 }
             }
 
@@ -476,13 +559,26 @@ public class AgentOrchestrator implements SubagentRunner {
                     model
             );
 
-            double requestTemperature = "REVIEWER".equals(agentRole)
+            boolean forceFinalAnswerTurn = !unlimitedIterations
+                    && isReadOnlyWorker
+                    && maxIterations > 1
+                    && iteration == maxIterations;
+            if (forceFinalAnswerTurn) {
+                workingHistory.add(ChatMessage.user(
+                        "[SISTEMA] Esta é sua ÚLTIMA iteração disponível. NÃO chame mais ferramentas: "
+                                + "sintetize imediatamente tudo o que você já leu e entregue sua resposta final completa no formato solicitado."
+                ));
+            }
+            List<ToolSpec> activeToolSpecs = forceFinalAnswerTurn ? List.of() : toolSpecs;
+            Set<String> activeKnownTools = forceFinalAnswerTurn ? Set.of() : knownTools;
+
+            double requestTemperature = isDeterministicAgent(agentName, agentRole)
                     ? properties.getLlm().getReviewerTemperature()
                     : properties.getLlm().getTemperature();
             LlmRequest request = LlmRequest.builder()
                     .model(model)
                     .messages(workingHistory)
-                    .tools(toolSpecs)
+                    .tools(activeToolSpecs)
                     .temperature(requestTemperature)
                     .topP(properties.getLlm().getTopP())
                     .maxTokens(properties.getLlm().getMaxOutputTokens())
@@ -494,7 +590,7 @@ public class AgentOrchestrator implements SubagentRunner {
             long inferenceStartNanos = System.nanoTime();
             try {
                 response = callLlmWithGpuSemaphore(
-                        session, agentName, agentRole, request, knownTools, iteration, displayMaxIterations, cancel);
+                        session, agentName, agentRole, request, activeKnownTools, iteration, displayMaxIterations, cancel);
             } catch (LlmClientException ex) {
                 if (!isRecoverableToolParseError(ex)) {
                     throw ex;
@@ -709,6 +805,7 @@ public class AgentOrchestrator implements SubagentRunner {
             boolean anyFailureInTurn = false;
             boolean repeatedFailedCallInTurn = false;
             boolean abortRemainingInBatch = false;
+            String efficiencyNudgeReason = null;
             StringBuilder fallbackToolResults = useTextToolHistory ? new StringBuilder() : null;
 
             for (ToolCall tc : toolCalls) {
@@ -855,11 +952,23 @@ public class AgentOrchestrator implements SubagentRunner {
                     anySuccessInTurn = true;
                     if ("write_file".equals(toolName) || "edit_file".equals(toolName)) {
                         String editedPath = extractPathArg(rawArgs);
-                        modifiedFilesSinceVerify.add(editedPath.isEmpty() ? toolName : editedPath);
+                        String pathKey = editedPath.isEmpty() ? toolName : editedPath;
+                        modifiedFilesSinceVerify.add(pathKey);
+                        if ("CODER".equals(agentRole)) {
+                            int edits = fileEditCounts.merge(pathKey, 1, Integer::sum);
+                            if (edits >= 5 && edits % 5 == 0) {
+                                efficiencyNudgeReason = "Você já editou o arquivo `" + pathKey + "` " + edits + " vezes nesta tarefa.";
+                            }
+                        }
                     } else if ("run_command".equals(toolName) && !isBackgroundRunCommand(rawArgs, result.output())) {
                         modifiedFilesSinceVerify.clear();
                         lastCommandFailed = false;
                         verifiedCommandPassed = true;
+                    } else if ("run_command".equals(toolName) && isBackgroundRunCommand(rawArgs, result.output()) && "CODER".equals(agentRole)) {
+                        serverStartCount++;
+                        if (serverStartCount >= 3 && serverStartCount % 3 == 0) {
+                            efficiencyNudgeReason = "Você já reiniciou o servidor em background " + serverStartCount + " vezes nesta tarefa.";
+                        }
                     }
                 } else {
                     anyFailureInTurn = true;
@@ -884,6 +993,23 @@ public class AgentOrchestrator implements SubagentRunner {
                         "[RESULTADO DAS FERRAMENTAS]\n" + fallbackToolResults.toString().trim()
                                 + "\n\nCom base nesses resultados reais, chame a próxima ferramenta necessária agora "
                                 + "ou apresente o relatório final se tudo já estiver concluído e verificado."
+                ));
+            }
+
+            if (efficiencyNudgeReason != null && !anyFailureInTurn) {
+                emitOperationStatus(
+                        session.getId(),
+                        agentName,
+                        OperationCategory.RECOVERY,
+                        "Sugerindo diagnóstico direto para evitar tentativa-e-erro...",
+                        iteration,
+                        displayMaxIterations,
+                        model
+                );
+                workingHistory.add(ChatMessage.user(
+                        "[AVISO DE EFICIÊNCIA] " + efficiencyNudgeReason
+                                + " Pare de editar por tentativa-e-erro ou rodar `mvn clean package` após cada linha: "
+                                + "faça um diagnóstico direto com `eval_js` / `console.log` / leitura de logs para confirmar a causa raiz exata e aplique todas as correções necessárias de uma vez."
                 ));
             }
 
@@ -1087,18 +1213,45 @@ public class AgentOrchestrator implements SubagentRunner {
         return checkInOutcome.finalAnswer();
     }
 
+    static boolean isDeterministicAgent(String agentName, String agentRole) {
+        if ("REVIEWER".equals(agentRole)) {
+            return true;
+        }
+        if (agentName == null || agentName.isBlank()) {
+            return false;
+        }
+        String lower = agentName.trim().toLowerCase();
+        return lower.equals("router")
+                || lower.startsWith("router-")
+                || lower.equals("tech-lead-planner")
+                || lower.startsWith("tech-lead-")
+                || lower.equals("architect-retry")
+                || lower.equals("orchestrator-course-correction")
+                || lower.startsWith("reviewer-req-")
+                || lower.equals("reviewer-final")
+                || lower.startsWith("reviewer-final-");
+    }
+
     static String resolveAgentRole(String agentName) {
         if (agentName == null || agentName.isBlank()) {
             return "CODER";
         }
         String lower = agentName.trim().toLowerCase();
-        if (lower.equals("reviewer-final")
+        if (lower.equals("router")
+                || lower.startsWith("router-")
+                || lower.equals("product-owner")
+                || lower.startsWith("product-owner-")
+                || lower.equals("tech-lead-planner")
+                || lower.startsWith("tech-lead-")
+                || lower.equals("reviewer-final")
                 || lower.startsWith("reviewer-final-")
+                || lower.startsWith("reviewer-req-")
                 || lower.equals("architect")
                 || lower.startsWith("architect-")
                 || lower.equals("planner")
                 || lower.startsWith("planner-")
                 || lower.equals("orchestrator")
+                || lower.equals("orchestrator-course-correction")
                 || lower.startsWith("orchestrator-checkin-")
                 || lower.equals("orchestrator-checkin")
                 || lower.startsWith("orchestrator-rescue-")) {

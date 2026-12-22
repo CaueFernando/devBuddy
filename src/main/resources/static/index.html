@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DevBuddy — Orquestrador Agêntico Local</title>
     <link rel="stylesheet" href="/styles.css">
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
 </head>
 <body>
 <div class="app-shell">
@@ -19,7 +20,7 @@
             <span class="topbar-divider" aria-hidden="true">/</span>
 
             <div class="workspace-actions-bar">
-                <span id="workspaceDisplayBadge" class="workspace-current-chip" title="Workspace atual">
+                <span id="workspaceDisplayBadge" class="workspace-current-chip" role="button" tabindex="0" title="Clique para ver/editar o contexto do projeto (.devbuddy/project.md)">
                     <span class="folder-icon" aria-hidden="true">📁</span>
                     <span id="workspaceDisplayName">Nenhum</span>
                 </span>
@@ -82,6 +83,7 @@
                 <div class="section-header">
                     <span>Plano Atual</span>
                     <div class="plan-header-pills">
+                        <button id="openSpecDocsBtn" type="button" class="sidebar-icon-btn hidden" title="Ver Arquitetura, Wireframes e Requisitos">📄 Spec</button>
                         <span id="planProgressBadge" class="plan-count hidden">0/0</span>
                         <span id="sessionStatusPill" class="pill idle">IDLE</span>
                     </div>
@@ -140,14 +142,11 @@
 
             <div class="sidebar-section skills-section">
                 <div class="section-header">
-                    <span>Skills Ativas</span>
-                    <div class="plan-header-pills">
-                        <span id="skillsModeBadge" class="plan-count">auto</span>
-                        <button id="resetSkillsAutoBtn" type="button" class="sidebar-icon-btn hidden" title="Voltar para detecção automática de skills">↺</button>
-                    </div>
+                    <span>Skills</span>
+                    <span id="skillsCountBadge" class="plan-count" title="Skills disponíveis para uso autônomo pelo agente">0</span>
                 </div>
                 <div id="skillsList" class="skills-list">
-                    <div class="empty-hint">Nenhuma skill em skills/.</div>
+                    <div class="empty-hint">Nenhuma skill carregada.</div>
                 </div>
             </div>
         </aside>
@@ -223,7 +222,7 @@
 
                             <label class="composer-select-pill" title="Modo de execução">
                                 <select id="modeSelect">
-                                    <option value="AUTONOMOUS_GOAL" selected>Autônomo (Orq + Dev)</option>
+                                    <option value="AUTONOMOUS_GOAL" selected>Inteligente (Triagem + Spec + Dev)</option>
                                     <option value="DIRECT">Direto (Rápido)</option>
                                 </select>
                             </label>
@@ -464,21 +463,6 @@
 
             <div class="modal-section-divider"></div>
 
-            <div class="form-field">
-                <label>Iterações por marco (Coder)</label>
-                <div class="preset-chips" id="iterationPresets">
-                    <button type="button" class="preset-chip" data-iter="60">60</button>
-                    <button type="button" class="preset-chip" data-iter="150">150</button>
-                    <button type="button" class="preset-chip" data-iter="300">300</button>
-                    <button type="button" class="preset-chip" data-iter="0">∞ Ilimitado</button>
-                </div>
-            </div>
-
-            <div class="form-field">
-                <label for="maxIterationsMilestoneInput">Limite por marco (0 = ∞ ilimitado)</label>
-                <input id="maxIterationsMilestoneInput" type="number" min="0" max="1000" step="10">
-            </div>
-
             <div class="form-grid-2">
                 <div class="form-field">
                     <label for="orchestratorCheckInSelect">Check-in do Orquestrador</label>
@@ -490,7 +474,7 @@
                     </select>
                 </div>
                 <div class="form-field">
-                    <label for="maxAttemptsMilestoneInput">Tentativas por marco</label>
+                    <label for="maxAttemptsMilestoneInput">Tentativas por atividade</label>
                     <input id="maxAttemptsMilestoneInput" type="number" min="1" max="10" step="1">
                 </div>
             </div>
@@ -522,13 +506,57 @@
             </div>
 
             <p class="field-hint" style="margin: 0;">
-                Alinhe o contexto com o <code>num_ctx</code> do Ollama. Com <code>0 (∞)</code>, o marco só para quando concluir, cancelar ou bater no circuit breaker — e o Orquestrador entra periodicamente e nos erros.
+                Alinhe o contexto com o <code>num_ctx</code> do Ollama. O Dev executa sem limite artificial de iterações e sem rollback destrutivo — quando o contexto chega no limite configurado (ex.: 75%), a auto-compactação resume o histórico mantendo o trabalho no disco.
             </p>
             <div id="contextSettingsError" class="folder-modal-error hidden"></div>
         </div>
         <div class="modal-footer">
             <button id="cancelContextSettingsBtn" type="button" class="btn btn-secondary">Cancelar</button>
             <button id="saveContextSettingsBtn" type="button" class="btn btn-primary">Salvar</button>
+        </div>
+    </div>
+</div>
+
+<!-- Spec & Docs Modal (Architecture + Mermaid, Wireframe, Requirements & Tasks) -->
+<div id="specDocsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="specDocsModalTitle">
+    <div class="modal-dialog modal-dialog-lg">
+        <div class="modal-header">
+            <div class="spec-modal-title-row">
+                <h3 id="specDocsModalTitle">📐 Especificação do Projeto</h3>
+                <span id="specTargetPortBadge" class="spec-port-badge hidden">Porta :8081</span>
+            </div>
+            <button id="closeSpecDocsBtn" type="button" class="btn btn-icon" title="Fechar">✕</button>
+        </div>
+        <div class="modal-body spec-modal-body">
+            <div class="segmented-tabs" role="tablist">
+                <button id="tabSpecProjectBtn" type="button" class="segmented-tab" role="tab" aria-selected="false">📁 Projeto</button>
+                <button id="tabSpecProductBtn" type="button" class="segmented-tab" role="tab" aria-selected="false">💡 Produto</button>
+                <button id="tabSpecArchBtn" type="button" class="segmented-tab active" role="tab" aria-selected="true">📐 Arquitetura</button>
+                <button id="tabSpecWireframeBtn" type="button" class="segmented-tab" role="tab" aria-selected="false">🎨 Wireframe</button>
+                <button id="tabSpecRequirementsBtn" type="button" class="segmented-tab" role="tab" aria-selected="false">📋 Requisitos</button>
+            </div>
+            <div id="tabSpecProjectPanel" class="tab-panel spec-doc-panel hidden">
+                <p class="field-hint" style="margin: 0;">
+                    O DevBuddy injeta automaticamente o resumo do workspace (stack, arquivos, commits e <code>.devbuddy/project.md</code>) em cada prompt para que o modelo saiba exatamente em qual projeto está atuando.
+                </p>
+                <details class="project-snapshot-details">
+                    <summary>🔎 Contexto detectado automaticamente (stack, arquivos e Git)</summary>
+                    <pre id="projectSnapshotPreview" class="project-snapshot-pre"></pre>
+                </details>
+                <label class="project-editor-label" for="projectContextTextarea">Arquivo <code>.devbuddy/project.md</code> (editável — notas fora do bloco AUTO são preservadas)</label>
+                <textarea id="projectContextTextarea" class="project-context-textarea" rows="12" spellcheck="false" placeholder="Descreva regras fixas do projeto, arquitetura, porta alvo ou notas que o DevBuddy deve sempre lembrar..."></textarea>
+                <div class="project-context-actions">
+                    <span id="projectContextSaveStatus" class="field-hint"></span>
+                    <button id="saveProjectContextBtn" type="button" class="btn btn-primary btn-sm">💾 Salvar Contexto</button>
+                </div>
+            </div>
+            <div id="tabSpecProductPanel" class="tab-panel spec-doc-panel md-body hidden"></div>
+            <div id="tabSpecArchPanel" class="tab-panel spec-doc-panel md-body"></div>
+            <div id="tabSpecWireframePanel" class="tab-panel spec-doc-panel md-body hidden"></div>
+            <div id="tabSpecRequirementsPanel" class="tab-panel spec-doc-panel hidden"></div>
+        </div>
+        <div class="modal-footer">
+            <button id="closeSpecDocsFooterBtn" type="button" class="btn btn-secondary">Fechar</button>
         </div>
     </div>
 </div>

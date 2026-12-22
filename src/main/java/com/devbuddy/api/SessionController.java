@@ -12,6 +12,7 @@ import com.devbuddy.agent.UserInteractionService;
 import com.devbuddy.config.DevBuddyProperties;
 import com.devbuddy.skills.SkillService;
 import com.devbuddy.workspace.GitCheckpointService;
+import com.devbuddy.workspace.WorkspaceContextService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -22,10 +23,12 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -47,6 +50,7 @@ public class SessionController {
     private final GitCheckpointService gitCheckpointService;
     private final SkillService skillService;
     private final UserInteractionService userInteractionService;
+    private final WorkspaceContextService workspaceContextService;
 
     public SessionController(
             SessionManager sessionManager,
@@ -55,7 +59,7 @@ public class SessionController {
             DevBuddyProperties properties,
             GitCheckpointService gitCheckpointService
     ) {
-        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, null, null);
+        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, null, null, null);
     }
 
     public SessionController(
@@ -66,7 +70,19 @@ public class SessionController {
             GitCheckpointService gitCheckpointService,
             SkillService skillService
     ) {
-        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, skillService, null);
+        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, skillService, null, null);
+    }
+
+    public SessionController(
+            SessionManager sessionManager,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            DevBuddyProperties properties,
+            GitCheckpointService gitCheckpointService,
+            SkillService skillService,
+            UserInteractionService userInteractionService
+    ) {
+        this(sessionManager, eventBusService, approvalService, properties, gitCheckpointService, skillService, userInteractionService, null);
     }
 
     @Autowired
@@ -77,7 +93,8 @@ public class SessionController {
             DevBuddyProperties properties,
             GitCheckpointService gitCheckpointService,
             SkillService skillService,
-            UserInteractionService userInteractionService
+            UserInteractionService userInteractionService,
+            WorkspaceContextService workspaceContextService
     ) {
         this.sessionManager = sessionManager;
         this.eventBusService = eventBusService;
@@ -88,6 +105,9 @@ public class SessionController {
         this.userInteractionService = userInteractionService != null
                 ? userInteractionService
                 : new UserInteractionService(eventBusService);
+        this.workspaceContextService = workspaceContextService != null
+                ? workspaceContextService
+                : new WorkspaceContextService(gitCheckpointService, new ObjectMapper());
     }
 
     @GetMapping
@@ -269,6 +289,93 @@ public class SessionController {
         return Map.of("resumed", true, "sessionId", id);
     }
 
+    @GetMapping("/{id}/spec")
+    public Map<String, Object> getSessionSpec(@PathVariable String id) {
+        AgentSession session = sessionManager.getRequiredSession(id);
+        GoalState goal = session.getGoalState();
+        Path workspacePath = session.getWorkspacePath() != null && !session.getWorkspacePath().isBlank()
+                ? Path.of(session.getWorkspacePath()).toAbsolutePath().normalize()
+                : null;
+
+        String productDoc = goal != null && goal.getProductDoc() != null && !goal.getProductDoc().isBlank()
+                ? goal.getProductDoc()
+                : readSpecFileIfPresent(workspacePath, "product.md");
+        String architectureDoc = goal != null && goal.getArchitectureDoc() != null && !goal.getArchitectureDoc().isBlank()
+                ? goal.getArchitectureDoc()
+                : readSpecFileIfPresent(workspacePath, "architecture.md");
+        String wireframeDoc = goal != null && goal.getWireframeDoc() != null && !goal.getWireframeDoc().isBlank()
+                ? goal.getWireframeDoc()
+                : readSpecFileIfPresent(workspacePath, "wireframe.md");
+        String requirementsDoc = goal != null && goal.getRequirementsDoc() != null && !goal.getRequirementsDoc().isBlank()
+                ? goal.getRequirementsDoc()
+                : readSpecFileIfPresent(workspacePath, "requirements.md");
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("routeIntent", goal == null ? "" : (goal.getRouteIntent() == null ? "" : goal.getRouteIntent()));
+        payload.put("targetPort", goal == null ? null : goal.getTargetPort());
+        payload.put("specApproved", goal != null && goal.isSpecApproved());
+        payload.put("architectureContract", goal == null ? "" : (goal.getArchitectureContract() == null ? "" : goal.getArchitectureContract()));
+        payload.put("uiSpec", goal == null ? "" : (goal.getUiSpec() == null ? "" : goal.getUiSpec()));
+        payload.put("productDoc", productDoc);
+        payload.put("architectureDoc", architectureDoc);
+        payload.put("wireframeDoc", wireframeDoc);
+        payload.put("requirementsDoc", requirementsDoc);
+        payload.put("requirements", goal == null || goal.getRequirements() == null ? List.of() : goal.getRequirements());
+        payload.put("milestones", goal == null || goal.getMilestones() == null ? List.of() : goal.getMilestones());
+        payload.put("projectDoc", workspaceContextService.readProjectContextFile(workspacePath));
+        payload.put("workspaceSnapshot", workspaceContextService.buildWorkspaceContextBlock(workspacePath));
+        return payload;
+    }
+
+    @GetMapping("/{id}/project-context")
+    public Map<String, Object> getProjectContext(@PathVariable String id) {
+        AgentSession session = sessionManager.getRequiredSession(id);
+        Path workspacePath = session.getWorkspacePath() != null && !session.getWorkspacePath().isBlank()
+                ? Path.of(session.getWorkspacePath()).toAbsolutePath().normalize()
+                : null;
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("workspacePath", workspacePath == null ? "" : workspacePath.toString());
+        payload.put("filePath", WorkspaceContextService.PROJECT_CONTEXT_RELATIVE_PATH);
+        payload.put("projectDoc", workspaceContextService.readProjectContextFile(workspacePath));
+        payload.put("workspaceSnapshot", workspaceContextService.buildWorkspaceContextBlock(workspacePath));
+        return payload;
+    }
+
+    @PutMapping("/{id}/project-context")
+    public Map<String, Object> updateProjectContext(
+            @PathVariable String id,
+            @RequestBody(required = false) UpdateProjectContextRequest request
+    ) {
+        AgentSession session = sessionManager.getRequiredSession(id);
+        if (session.getWorkspacePath() == null || session.getWorkspacePath().isBlank()) {
+            throw new IllegalArgumentException("Esta sessão não possui workspace configurado.");
+        }
+        Path workspacePath = Path.of(session.getWorkspacePath()).toAbsolutePath().normalize();
+        String content = request == null || request.getContent() == null ? "" : request.getContent();
+        workspaceContextService.saveProjectContextFile(workspacePath, content);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("saved", true);
+        payload.put("filePath", WorkspaceContextService.PROJECT_CONTEXT_RELATIVE_PATH);
+        payload.put("projectDoc", workspaceContextService.readProjectContextFile(workspacePath));
+        payload.put("workspaceSnapshot", workspaceContextService.buildWorkspaceContextBlock(workspacePath));
+        return payload;
+    }
+
+    private String readSpecFileIfPresent(Path workspacePath, String fileName) {
+        if (workspacePath == null) {
+            return "";
+        }
+        try {
+            Path file = workspacePath.resolve(".devbuddy").resolve("spec").resolve(fileName);
+            if (java.nio.file.Files.isRegularFile(file)) {
+                return java.nio.file.Files.readString(file, java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) {
+            // Non-critical spec fallback read.
+        }
+        return "";
+    }
+
     @GetMapping(path = "/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public ResponseEntity<SseEmitter> streamEvents(@PathVariable String id) {
         if (sessionManager.findSession(id).isEmpty()) {
@@ -375,6 +482,11 @@ public class SessionController {
     public static class InteractionResolveRequest {
         private String selectedOptionId;
         private String customText;
+    }
+
+    @Data
+    public static class UpdateProjectContextRequest {
+        private String content;
     }
 
     @Data

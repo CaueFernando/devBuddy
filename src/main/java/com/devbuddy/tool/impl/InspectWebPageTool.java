@@ -4,14 +4,18 @@ import com.devbuddy.tool.AgentTool;
 import com.devbuddy.tool.ToolContext;
 import com.devbuddy.tool.ToolResult;
 import com.devbuddy.workspace.BrowserInspectionService;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Inspects a local web page (localhost or workspace HTML file) in headless Chrome/Edge via CDP,
@@ -19,10 +23,52 @@ import java.util.Map;
  * canvas rendering, and visual screenshots.
  */
 @Component
-@RequiredArgsConstructor
 public class InspectWebPageTool implements AgentTool {
 
     private final BrowserInspectionService browserInspectionService;
+    private final int protectedPort;
+
+    public InspectWebPageTool(BrowserInspectionService browserInspectionService) {
+        this(browserInspectionService, 8080);
+    }
+
+    @Autowired
+    public InspectWebPageTool(
+            BrowserInspectionService browserInspectionService,
+            @Value("${server.port:8080}") int serverPort
+    ) {
+        this.browserInspectionService = browserInspectionService;
+        this.protectedPort = serverPort > 0 ? serverPort : 8080;
+    }
+
+    static Optional<String> validateNotProtectedPort(String rawUrl, int protectedPort) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return Optional.empty();
+        }
+        URI uri;
+        try {
+            uri = URI.create(rawUrl.trim());
+        } catch (Exception ignored) {
+            return Optional.empty();
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            return Optional.empty();
+        }
+        if (!BrowserInspectionService.isLoopbackHost(uri.getHost())) {
+            return Optional.empty();
+        }
+        int port = uri.getPort() > 0 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
+        if (port == protectedPort) {
+            return Optional.of(
+                    "BLOQUEADO: a porta " + protectedPort
+                            + " pertence ao próprio DevBuddy (interface de controle), NÃO à aplicação do workspace. "
+                            + "Inicie e inspecione a aplicação alvo em outra porta livre (ex.: http://localhost:"
+                            + (protectedPort + 1) + "/)."
+            );
+        }
+        return Optional.empty();
+    }
 
     @Override
     public String getName() {
@@ -31,7 +77,7 @@ public class InspectWebPageTool implements AgentTool {
 
     @Override
     public String getDescription() {
-        return "Abre uma página local (http://localhost:..., http://127.0.0.1:... ou file:// dentro do workspace) no Chrome/Edge headless, executa ações interativas opcionais (click, type, select, upload_file, press_key, wait_ms, wait_selector, assert_text, check_canvas), coleta erros de console, exceções JS, respostas HTTP >= 400, métricas de DOM/canvas/overflow/imagens quebradas e gera capturas de tela reais (.devbuddy/screenshots/).";
+        return "Abre uma página local (http://localhost:..., http://127.0.0.1:... ou file:// dentro do workspace) no Chrome/Edge headless com WebGL habilitado, executa ações interativas opcionais (click, type, select, upload_file, press_key, wait_ms, wait_selector, assert_text, check_canvas, eval_js), coleta console.log/warnings/erros, exceções JS, recursos de rede carregados (JS/WASM/ROM/API), falhas HTTP >= 400, métricas de DOM/canvas real (pixels não-pretos e delta entre frames) e gera capturas de tela reais (.devbuddy/screenshots/).";
     }
 
     @Override
@@ -49,7 +95,7 @@ public class InspectWebPageTool implements AgentTool {
         Map<String, Object> actionProps = new LinkedHashMap<>();
         actionProps.put("type", Map.of(
                 "type", "string",
-                "enum", List.of("click", "type", "select", "upload_file", "press_key", "wait_ms", "wait_selector", "assert_text", "check_canvas"),
+                "enum", List.of("click", "type", "select", "upload_file", "press_key", "wait_ms", "wait_selector", "assert_text", "check_canvas", "eval_js"),
                 "description", "Ação interativa CDP a executar em sequência na viewport desktop antes do print/auditoria."
         ));
         actionProps.put("selector", Map.of(
@@ -58,7 +104,7 @@ public class InspectWebPageTool implements AgentTool {
         ));
         actionProps.put("value", Map.of(
                 "type", "string",
-                "description", "Texto para type/select/assert_text, tecla para press_key ou caminho relativo no workspace para upload_file."
+                "description", "Texto para type/select/assert_text, tecla para press_key, expressão JS para eval_js, 'animate' para medir 2 frames em check_canvas ou caminho relativo no workspace para upload_file."
         ));
         actionProps.put("wait_ms", Map.of(
                 "type", "integer",
@@ -110,6 +156,10 @@ public class InspectWebPageTool implements AgentTool {
     @Override
     public ToolResult execute(JsonNode arguments, ToolContext context) {
         String url = arguments.path("url").asString("").trim();
+        Optional<String> protectedPortError = validateNotProtectedPort(url, protectedPort);
+        if (protectedPortError.isPresent()) {
+            return ToolResult.error(protectedPortError.get());
+        }
         int width = arguments.path("viewport_width").asInt(1280);
         int height = arguments.path("viewport_height").asInt(800);
         boolean includeMobile = arguments.path("include_mobile").asBoolean(false);

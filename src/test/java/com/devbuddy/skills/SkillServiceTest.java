@@ -85,4 +85,135 @@ class SkillServiceTest {
                 .doesNotContain("Retro Emulation Skill")
                 .doesNotContain("QR Controller Skill");
     }
+
+    @Test
+    void loadsSkillMdPacksWithMultilineYamlFrontmatterAndSkipsTemplates(@TempDir Path tempDir) throws Exception {
+        Path localDir = tempDir.resolve("skills");
+        Path packDir = tempDir.resolve("SkillsPct/skills/skills");
+        Files.createDirectories(localDir);
+        Files.createDirectories(packDir.resolve("frontend-design"));
+        Files.createDirectories(packDir.resolve("academy-guide"));
+        Files.createDirectories(packDir.resolve("template"));
+
+        Files.writeString(localDir.resolve("frontend-design.md"),
+                "# Local Frontend Override\nPreferir layout cockpit.", StandardCharsets.UTF_8);
+
+        Files.writeString(packDir.resolve("frontend-design/SKILL.md"), """
+                ---
+                name: frontend-design
+                description: External pack version that should be overridden by local skill.
+                ---
+                # External Frontend
+                Should not win.
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(packDir.resolve("academy-guide/SKILL.md"), """
+                ---
+                name: academy-guide
+                description: >
+                  Recommends matching courses and tutorials
+                  from the learning hub.
+                ---
+                # Academy Guide
+                Detailed guide content.
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(packDir.resolve("template/SKILL.md"), """
+                ---
+                name: template-example
+                description: Must be ignored.
+                ---
+                # Template
+                """, StandardCharsets.UTF_8);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSkillsDir(localDir.toString());
+        props.getStorage().setExtraSkillsDirs(java.util.List.of(packDir.toString()));
+        SkillService service = new SkillService(props);
+
+        var loaded = service.listSkills();
+        assertThat(loaded).extracting(SkillService.SkillInfo::id)
+                .containsExactly("academy-guide", "frontend-design");
+
+        SkillService.SkillInfo overridden = service.findSkill("frontend-design").orElseThrow();
+        assertThat(overridden.sourceLabel()).isEqualTo("local");
+        assertThat(overridden.title()).isEqualTo("Local Frontend Override");
+
+        SkillService.SkillInfo academy = service.findSkill("academy-guide").orElseThrow();
+        assertThat(academy.sourceLabel()).isEqualTo("SkillsPct");
+        assertThat(academy.description()).isEqualTo("Recommends matching courses and tutorials from the learning hub.");
+    }
+
+    @Test
+    void buildsAutonomousSkillsBlockWithCoreAndOnDemandCatalog(@TempDir Path tempDir) throws Exception {
+        Path localDir = tempDir.resolve("skills");
+        Path packDir = tempDir.resolve("MyPack/skills");
+        Path workspaceDir = tempDir.resolve("ws");
+        Files.createDirectories(localDir);
+        Files.createDirectories(packDir.resolve("pdf"));
+        Files.createDirectories(workspaceDir);
+
+        Files.writeString(localDir.resolve("java-springboot-25.md"),
+                "# Java 25 Skill\nUse Spring Boot 4.2.1.", StandardCharsets.UTF_8);
+        Files.writeString(packDir.resolve("pdf/SKILL.md"), """
+                ---
+                name: pdf
+                description: Extract text and fill PDF forms.
+                ---
+                # PDF Toolkit
+                VERY_LONG_BODY_ONLY_ON_DEMAND
+                """, StandardCharsets.UTF_8);
+        Files.writeString(workspaceDir.resolve("pom.xml"), "<project/>", StandardCharsets.UTF_8);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSkillsDir(localDir.toString());
+        props.getStorage().setExtraSkillsDirs(java.util.List.of(packDir.toString()));
+        SkillService service = new SkillService(props);
+
+        String block = service.buildAutonomousSkillsBlock(workspaceDir, "Criar endpoint REST");
+        assertThat(block)
+                .contains("Java 25 Skill")
+                .contains("Use Spring Boot 4.2.1.")
+                .contains("SKILLS DISPONÍVEIS SOB DEMANDA")
+                .contains("`pdf`: Extract text and fill PDF forms.")
+                .doesNotContain("VERY_LONG_BODY_ONLY_ON_DEMAND");
+    }
+
+    @Test
+    void readsSkillAndCompanionFileAndBlocksPathTraversal(@TempDir Path tempDir) throws Exception {
+        Path localDir = tempDir.resolve("skills");
+        Path packDir = tempDir.resolve("Pack/skills");
+        Files.createDirectories(localDir);
+        Files.createDirectories(packDir.resolve("pdf"));
+
+        Files.writeString(packDir.resolve("secret.txt"), "NOPE", StandardCharsets.UTF_8);
+        Files.writeString(packDir.resolve("pdf/SKILL.md"), """
+                ---
+                name: pdf
+                description: PDF tools.
+                ---
+                # PDF Toolkit
+                Read REFERENCE.md for advanced usage.
+                """, StandardCharsets.UTF_8);
+        Files.writeString(packDir.resolve("pdf/REFERENCE.md"), "ADVANCED_PDF_REF", StandardCharsets.UTF_8);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSkillsDir(localDir.toString());
+        props.getStorage().setExtraSkillsDirs(java.util.List.of(packDir.toString()));
+        SkillService service = new SkillService(props);
+
+        var mainRes = service.readSkill("pdf", null);
+        assertThat(mainRes.success()).isTrue();
+        assertThat(mainRes.content())
+                .contains("Read REFERENCE.md for advanced usage.")
+                .contains("REFERENCE.md");
+
+        var refRes = service.readSkill("pdf", "REFERENCE.md");
+        assertThat(refRes.success()).isTrue();
+        assertThat(refRes.content()).contains("ADVANCED_PDF_REF");
+
+        var traversalRes = service.readSkill("pdf", "../secret.txt");
+        assertThat(traversalRes.success()).isFalse();
+        assertThat(traversalRes.error()).contains("inválido");
+    }
 }

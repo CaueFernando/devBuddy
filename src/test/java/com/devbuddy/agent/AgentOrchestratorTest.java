@@ -973,6 +973,109 @@ class AgentOrchestratorTest {
         return new TestHarness(orchestrator, eventBus, approvalService, props);
     }
 
+    @Test
+    void readOnlyWorkerForcesFinalAnswerWithoutToolsOnLastIteration(@TempDir Path tempDir) throws Exception {
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                LlmResponse.builder()
+                        .toolCalls(List.of(ToolCall.builder()
+                                .id("c1")
+                                .type("function")
+                                .function(ToolCall.FunctionCall.builder()
+                                        .name("list_dir")
+                                        .arguments("{\"path\":\".\"}")
+                                        .build())
+                                .build()))
+                        .usage(TokenUsage.builder().promptTokens(40).completionTokens(10).totalTokens(50).build())
+                        .build(),
+                LlmResponse.builder()
+                        .content("Resumo final sintetizado com base na leitura.")
+                        .usage(TokenUsage.builder().promptTokens(60).completionTokens(15).totalTokens(75).build())
+                        .build()
+        ));
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("ro1", "ReadOnly", tempDir.toString());
+        session.setModel("qwen3.5:35b");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator().runIsolatedWorker(
+                session,
+                "architect-design",
+                "Você é arquiteto somente leitura.",
+                "Analise o workspace.",
+                true,
+                2,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.completedCleanly()).isTrue();
+        assertThat(outcome.hitIterationLimit()).isFalse();
+        assertThat(outcome.finalAnswer()).contains("Resumo final sintetizado");
+        assertThat(stubLlm.capturedRequests).hasSize(2);
+        assertThat(stubLlm.capturedRequests.get(0).getTools()).isNotEmpty();
+        assertThat(stubLlm.capturedRequests.get(1).getTools()).isEmpty();
+        assertThat(stubLlm.capturedRequests.get(1).getMessages())
+                .anySatisfy(m -> assertThat(m.getContent()).contains("ÚLTIMA iteração disponível"));
+    }
+
+    @Test
+    void injectsNonDestructiveEfficiencyNudgeAfterRepeatedEditsToSameFile(@TempDir Path tempDir) throws Exception {
+        java.nio.file.Files.writeString(tempDir.resolve("app.js"), "v0");
+        List<LlmResponse> responses = new java.util.ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            responses.add(LlmResponse.builder()
+                    .toolCalls(List.of(ToolCall.builder()
+                            .id("e" + i)
+                            .type("function")
+                            .function(ToolCall.FunctionCall.builder()
+                                    .name("edit_file")
+                                    .arguments("{\"path\":\"app.js\",\"target\":\"v" + (i - 1) + "\",\"replacement\":\"v" + i + "\"}")
+                                    .build())
+                            .build()))
+                    .usage(TokenUsage.builder().promptTokens(40).completionTokens(10).totalTokens(50).build())
+                    .build());
+        }
+        responses.add(LlmResponse.builder()
+                .toolCalls(List.of(ToolCall.builder()
+                        .id("v1")
+                        .type("function")
+                        .function(ToolCall.FunctionCall.builder()
+                                .name("run_command")
+                                .arguments("{\"command\":\"echo ok\"}")
+                                .build())
+                        .build()))
+                .usage(TokenUsage.builder().promptTokens(50).completionTokens(10).totalTokens(60).build())
+                .build());
+        responses.add(LlmResponse.builder()
+                .content("Causa raiz corrigida de uma vez.")
+                .usage(TokenUsage.builder().promptTokens(60).completionTokens(10).totalTokens(70).build())
+                .build());
+
+        StubLlmClient stubLlm = new StubLlmClient(responses);
+        TestHarness harness = createHarness(stubLlm);
+        AgentSession session = new AgentSession("nudge1", "Nudge", tempDir.toString());
+        session.setModel("qwen3.5:35b");
+
+        AgentOrchestrator.WorkerOutcome outcome = harness.orchestrator().runIsolatedWorker(
+                session,
+                "worker-t-01.1",
+                "Você é coder.",
+                "Ajuste app.js.",
+                false,
+                0,
+                true,
+                false,
+                new CancellationToken()
+        );
+
+        assertThat(outcome.completedCleanly()).isTrue();
+        assertThat(outcome.hitCircuitBreaker()).isFalse();
+        assertThat(java.nio.file.Files.readString(tempDir.resolve("app.js"))).isEqualTo("v5");
+        assertThat(stubLlm.capturedRequests).hasSize(7);
+        assertThat(stubLlm.capturedRequests.get(5).getMessages())
+                .anySatisfy(m -> assertThat(m.getContent()).contains("[AVISO DE EFICIÊNCIA]").contains("app.js"));
+    }
+
     private record TestHarness(
             AgentOrchestrator orchestrator,
             EventBusService eventBus,

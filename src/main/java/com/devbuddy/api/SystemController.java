@@ -126,9 +126,16 @@ public class SystemController {
     }
 
     @GetMapping("/skills")
-    public List<Map<String, String>> skills() {
+    public List<Map<String, Object>> skills() {
         return skillService.listSkills().stream()
-                .map(s -> Map.of("id", s.id(), "title", s.title()))
+                .map(s -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("id", s.id());
+                    item.put("title", s.title());
+                    item.put("description", s.description() == null ? "" : s.description());
+                    item.put("source", s.sourceLabel() == null ? "local" : s.sourceLabel());
+                    return item;
+                })
                 .toList();
     }
 

@@ -180,4 +180,91 @@ class BrowserInspectionServiceTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void capturesConsoleLogsNetworkSummaryEvalJsAndDistinguishesBlankVsRenderedCanvas(@TempDir Path workspace) throws Exception {
+        DevBuddyProperties props = new DevBuddyProperties();
+        BrowserInspectionService service = new BrowserInspectionService(props, new WorkspaceGuard(), new ObjectMapper());
+        Assumptions.assumeTrue(service.findBrowserExecutable().isPresent(), "No local Chrome/Edge found");
+
+        String html = """
+                <!DOCTYPE html>
+                <html>
+                <head><meta charset="utf-8"><title>Emulator Diag Test</title></head>
+                <body style="margin:12px; background:#0b0d12; color:#fff;">
+                  <canvas id="hidden-canvas" width="200" height="120" style="display:none;"></canvas>
+                  <canvas id="blank-canvas" width="100" height="80" style="display:block; background:#000;"></canvas>
+                  <canvas id="live-canvas" width="240" height="160" style="display:block;"></canvas>
+                  <script src="/mock-engine.js"></script>
+                </body>
+                </html>
+                """;
+        String mockJs = """
+                window.EJS_STATUS = 'BOOTED_OK';
+                console.log('EJS_READY_LOG');
+                const lc = document.getElementById('live-canvas');
+                const lctx = lc.getContext('2d');
+                lctx.fillStyle = '#0f172a';
+                lctx.fillRect(0, 0, lc.width, lc.height);
+                lctx.fillStyle = '#3b82f6';
+                lctx.fillRect(20, 20, 120, 80);
+                lctx.fillStyle = '#22c55e';
+                lctx.fillRect(100, 50, 80, 70);
+                """;
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            if ("/mock-engine.js".equals(exchange.getRequestURI().getPath())) {
+                byte[] js = mockJs.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/javascript; charset=utf-8");
+                exchange.sendResponseHeaders(200, js.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(js);
+                }
+                return;
+            }
+            byte[] body = html.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        try {
+            BrowserInspectionService.InspectionResult result = service.inspect(
+                    new BrowserInspectionService.InspectionRequest(
+                            "http://127.0.0.1:" + port + "/",
+                            workspace,
+                            1024,
+                            720,
+                            false,
+                            400,
+                            "#live-canvas",
+                            java.util.List.of(
+                                    new BrowserInspectionService.BrowserAction("eval_js", "", "window.EJS_STATUS", 0),
+                                    new BrowserInspectionService.BrowserAction("check_canvas", "#blank-canvas", "", 0),
+                                    new BrowserInspectionService.BrowserAction("check_canvas", "canvas", "", 0)
+                            )
+                    )
+            );
+
+            assertThat(result.success()).isTrue();
+            assertThat(result.report())
+                    .contains("EJS_READY_LOG")
+                    .contains("/mock-engine.js")
+                    .contains("[OK] `eval_js`")
+                    .contains("BOOTED_OK")
+                    .contains("[FAIL] `check_canvas` (#blank-canvas)")
+                    .contains("hasNonUniformPixels=false")
+                    .contains("[OK] `check_canvas` (canvas)")
+                    .contains("id=live-canvas")
+                    .contains("hasNonUniformPixels=true")
+                    .contains("canvases=3 (visible=2)");
+        } finally {
+            server.stop(0);
+        }
+    }
 }

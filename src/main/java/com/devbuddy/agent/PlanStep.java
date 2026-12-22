@@ -6,6 +6,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.List;
+
 /**
  * Single step in a live agent execution plan checklist.
  */
@@ -15,7 +17,11 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class PlanStep {
+    private String id;
+    private String requirementId;
+    private String requirementTitle;
+    private List<String> targetFiles;
     private String title;
     @Builder.Default
-    private String status = "pending"; // pending, in_progress, done, failed, skipped
+    private String status = "pending"; // pending, in_progress, reviewing, done, failed, skipped
 }

@@ -309,6 +309,27 @@ public class GitCheckpointService {
     }
 
     /**
+     * Returns up to {@code limit} recent commits in {@code --oneline} format for workspace context injection.
+     */
+    public List<String> getRecentCommits(Path workspaceRoot, int limit) {
+        if (workspaceRoot == null || !Files.exists(workspaceRoot.resolve(".git"))) {
+            return List.of();
+        }
+        int safeLimit = Math.clamp(limit, 1, 20);
+        GitResult res = runGit(
+                workspaceRoot.toAbsolutePath().normalize(),
+                List.of("log", "-n", String.valueOf(safeLimit), "--oneline", "--no-decorate")
+        );
+        if (!res.ok() || res.output().isBlank()) {
+            return List.of();
+        }
+        return res.output().lines()
+                .map(String::trim)
+                .filter(line -> !line.isEmpty())
+                .toList();
+    }
+
+    /**
      * Stages all workspace changes and commits a checkpoint if there are pending modifications.
      */
     public Optional<String> createCheckpoint(Path workspaceRoot, String message) {

@@ -7,6 +7,9 @@ import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -93,6 +96,24 @@ public class BrowserInspectionService {
               const inputs = document.querySelectorAll('input, textarea, select').length;
               const forms = document.querySelectorAll('form').length;
               const canvases = document.querySelectorAll('canvas').length;
+              let visibleCanvases = Array.from(document.querySelectorAll('canvas')).filter(c => {
+                const r = c.getBoundingClientRect();
+                const s = window.getComputedStyle(c);
+                return c.width > 0 && c.height > 0 && r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+              }).length;
+              for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
+                try {
+                  const idoc = ifr.contentDocument;
+                  if (!idoc) continue;
+                  for (const c of Array.from(idoc.querySelectorAll('canvas'))) {
+                    const r = c.getBoundingClientRect();
+                    const s = ifr.contentWindow.getComputedStyle(c);
+                    if (c.width > 0 && c.height > 0 && r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0) {
+                      visibleCanvases++;
+                    }
+                  }
+                } catch {}
+              }
               const visibleInteractive = Array.from(document.querySelectorAll('button, a[href], input, textarea, select, [role="button"]'))
                 .filter(el => {
                   const r = el.getBoundingClientRect();
@@ -122,7 +143,7 @@ public class BrowserInspectionService {
                 hasHorizontalOverflow,
                 overflowElements,
                 headings,
-                counts: { buttons, links, inputs, forms, canvases, images: imgs.length, brokenImages: brokenImages.length, visibleInteractive },
+                counts: { buttons, links, inputs, forms, canvases, visibleCanvases, images: imgs.length, brokenImages: brokenImages.length, visibleInteractive },
                 layoutIssues,
                 textSample
               });
@@ -284,8 +305,8 @@ public class BrowserInspectionService {
         int defaultH = Math.clamp(properties.getBrowser().getDefaultViewportHeight(), 320, 2160);
         int width = request.viewportWidth() > 0 ? Math.clamp(request.viewportWidth(), 320, 2560) : defaultW;
         int height = request.viewportHeight() > 0 ? Math.clamp(request.viewportHeight(), 320, 2160) : defaultH;
-        int waitMs = Math.clamp(request.waitMs(), 200, 8000);
-        int timeoutSeconds = Math.clamp(properties.getBrowser().getInspectionTimeoutSeconds(), 5, 60);
+        int waitMs = Math.clamp(request.waitMs(), 200, 15000);
+        int timeoutSeconds = Math.clamp(properties.getBrowser().getInspectionTimeoutSeconds(), 5, 90);
 
         Path userDataDir = null;
         Process browserProcess = null;
@@ -298,7 +319,11 @@ public class BrowserInspectionService {
             List<String> cmd = List.of(
                     browserExe.toString(),
                     "--headless=new",
-                    "--disable-gpu",
+                    "--use-gl=angle",
+                    "--use-angle=swiftshader-webgl",
+                    "--enable-unsafe-swiftshader",
+                    "--enable-webgl",
+                    "--ignore-gpu-blocklist",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-extensions",
@@ -361,8 +386,10 @@ public class BrowserInspectionService {
                     actionOutcomes,
                     consoleErrors,
                     cdp.consoleWarnings,
+                    cdp.consoleLogs,
                     jsExceptions,
-                    networkErrors
+                    networkErrors,
+                    cdp.networkResources
             );
 
             return new InspectionResult(
@@ -557,13 +584,13 @@ public class BrowserInspectionService {
                             """.formatted(toJsString(value))));
                     case "wait_ms" -> {
                         shouldSettle = false;
-                        int ms = Math.clamp(action.waitMs() > 0 ? action.waitMs() : parseIntOrDefault(value, 500), 50, 5000);
+                        int ms = Math.clamp(action.waitMs() > 0 ? action.waitMs() : parseIntOrDefault(value, 500), 50, 15000);
                         Thread.sleep(ms);
                         outcomes.add(new ActionOutcome(step, type, ms + "ms", true, "Aguardado " + ms + "ms"));
                     }
                     case "wait_selector" -> {
                         shouldSettle = false;
-                        int maxMs = Math.clamp(action.waitMs() > 0 ? action.waitMs() : 5000, 200, 10000);
+                        int maxMs = Math.clamp(action.waitMs() > 0 ? action.waitMs() : 5000, 200, 15000);
                         boolean found = awaitSelectorFound(cdp, selector, maxMs);
                         outcomes.add(new ActionOutcome(step, type, selector, found,
                                 found ? "Seletor encontrado" : "Timeout aguardando seletor (" + maxMs + "ms)"));
@@ -582,43 +609,14 @@ public class BrowserInspectionService {
                                 })()
                                 """.formatted(toJsString(targetSelector), toJsString(value))));
                     }
+                    case "eval_js" -> {
+                        shouldSettle = false;
+                        outcomes.add(runEvalJsAction(cdp, step, value.isBlank() ? selector : value));
+                    }
                     case "check_canvas" -> {
                         shouldSettle = false;
                         String canvasSelector = selector.isEmpty() ? "canvas" : selector;
-                        outcomes.add(runJsAction(cdp, step, type, canvasSelector, """
-                                (() => {
-                                  const c = document.querySelector(%s);
-                                  if (!c) return { ok: false, detail: 'Canvas não encontrado' };
-                                  const r = c.getBoundingClientRect();
-                                  if (c.width <= 0 || c.height <= 0 || r.width <= 0 || r.height <= 0) {
-                                    return { ok: false, detail: 'Canvas sem dimensões visíveis (' + c.width + 'x' + c.height + ', rect ' + Math.round(r.width) + 'x' + Math.round(r.height) + ')' };
-                                  }
-                                  try {
-                                    const ctx = c.getContext('2d');
-                                    if (ctx) {
-                                      const sw = Math.min(c.width, 16);
-                                      const sh = Math.min(c.height, 16);
-                                      const seen = new Set();
-                                      for (let gx = 0; gx < sw; gx++) {
-                                        for (let gy = 0; gy < sh; gy++) {
-                                          const x = Math.min(c.width - 1, Math.floor((gx + 0.5) * c.width / sw));
-                                          const y = Math.min(c.height - 1, Math.floor((gy + 0.5) * c.height / sh));
-                                          const d = ctx.getImageData(x, y, 1, 1).data;
-                                          seen.add(d[0] + ',' + d[1] + ',' + d[2] + ',' + d[3]);
-                                        }
-                                      }
-                                      return {
-                                        ok: true,
-                                        detail: c.width + 'x' + c.height + ' (2D), hasNonUniformPixels=' + (seen.size > 1) + ', distinctSamples=' + seen.size
-                                      };
-                                    }
-                                    const dataUrlLen = c.toDataURL('image/png').length;
-                                    return { ok: true, detail: c.width + 'x' + c.height + ' (non-2D/WebGL), pngDataUrlChars=' + dataUrlLen };
-                                  } catch (err) {
-                                    return { ok: true, detail: c.width + 'x' + c.height + ' (canvas ativo; leitura de pixels restrita: ' + err.message + ')' };
-                                  }
-                                })()
-                                """.formatted(toJsString(canvasSelector))));
+                        outcomes.add(runCheckCanvasAction(cdp, step, canvasSelector, value, action.waitMs()));
                     }
                     default -> {
                         shouldSettle = false;
@@ -634,6 +632,256 @@ public class BrowserInspectionService {
                 outcomes.add(new ActionOutcome(step, type, target, false, "Erro: " + e.getMessage()));
             }
         }
+    }
+
+    private ActionOutcome runEvalJsAction(CdpSession cdp, int step, String expression) throws Exception {
+        if (expression == null || expression.isBlank()) {
+            return new ActionOutcome(step, "eval_js", "", false, "Expressão JS não informada em 'value'.");
+        }
+        String wrapped = """
+                (async () => {
+                  try {
+                    const result = await (%s);
+                    if (result === undefined) return { ok: true, detail: 'undefined' };
+                    if (typeof result === 'string') return { ok: true, detail: result };
+                    return { ok: true, detail: JSON.stringify(result) };
+                  } catch (e) {
+                    return { ok: false, detail: (e && e.message) ? e.message : String(e) };
+                  }
+                })()
+                """.formatted(expression);
+        JsonNode eval = cdp.send("Runtime.evaluate", Map.of(
+                "expression", wrapped,
+                "awaitPromise", true,
+                "returnByValue", true
+        ));
+        if (eval.has("exceptionDetails")) {
+            String err = eval.path("exceptionDetails").path("text").asString("JS error");
+            return new ActionOutcome(step, "eval_js", truncateForDetail(expression, 80), false, err);
+        }
+        JsonNode val = eval.path("result").path("value");
+        boolean ok = val.path("ok").asBoolean(false);
+        String detail = truncateForDetail(val.path("detail").asString(ok ? "OK" : "Falhou"), 1500);
+        return new ActionOutcome(step, "eval_js", truncateForDetail(expression, 80), ok, detail);
+    }
+
+    private ActionOutcome runCheckCanvasAction(
+            CdpSession cdp,
+            int step,
+            String selector,
+            String value,
+            int waitMs
+    ) throws Exception {
+        boolean explicitSelector = selector != null && !selector.isBlank() && !"canvas".equalsIgnoreCase(selector.trim());
+        String locatorJs = """
+                (() => {
+                  const explicit = %s;
+                  const targetSel = %s;
+                  const all = [];
+                  const collectFrom = (doc, win, offsetX, offsetY, frameLabel) => {
+                    const list = explicit ? Array.from(doc.querySelectorAll(targetSel)) : Array.from(doc.querySelectorAll('canvas'));
+                    for (const c of list) {
+                      const r = c.getBoundingClientRect();
+                      const s = win.getComputedStyle(c);
+                      const visible = c.width > 0 && c.height > 0 && r.width > 0 && r.height > 0
+                        && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+                      const is2d = (() => {
+                        try { return Boolean(c.getContext('2d')); } catch { return false; }
+                      })();
+                      all.push({
+                        id: c.id || '(sem id)',
+                        frame: frameLabel,
+                        w: c.width,
+                        h: c.height,
+                        x: Math.max(0, r.left + offsetX),
+                        y: Math.max(0, r.top + offsetY),
+                        rw: r.width,
+                        rh: r.height,
+                        display: s.display,
+                        visibility: s.visibility,
+                        visible,
+                        is2d,
+                        area: visible ? (r.width * r.height) : 0
+                      });
+                    }
+                  };
+                  collectFrom(document, window, 0, 0, 'main');
+                  for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
+                    try {
+                      if (!ifr.contentDocument || !ifr.contentWindow) continue;
+                      const ir = ifr.getBoundingClientRect();
+                      collectFrom(ifr.contentDocument, ifr.contentWindow, ir.left, ir.top, ifr.id || 'iframe');
+                    } catch {}
+                  }
+                  const visibleList = all.filter(x => x.visible).sort((a, b) => b.area - a.area);
+                  return JSON.stringify({
+                    vw: window.innerWidth || 1280,
+                    vh: window.innerHeight || 800,
+                    total: all.length,
+                    visibleCount: visibleList.length,
+                    chosen: visibleList.length > 0 ? visibleList[0] : null,
+                    all: all.slice(0, 8)
+                  });
+                })()
+                """.formatted(explicitSelector ? "true" : "false", toJsString(selector == null ? "canvas" : selector.trim()));
+
+        JsonNode locateEval = cdp.send("Runtime.evaluate", Map.of(
+                "expression", locatorJs,
+                "returnByValue", true
+        ));
+        JsonNode info = objectMapper.readTree(locateEval.path("result").path("value").asString("{}"));
+        int total = info.path("total").asInt(0);
+        int visibleCount = info.path("visibleCount").asInt(0);
+        JsonNode chosen = info.path("chosen");
+
+        if (chosen == null || chosen.isMissingNode() || chosen.isNull()) {
+            StringBuilder diag = new StringBuilder();
+            diag.append("Nenhum canvas visível encontrado (total=").append(total).append(")");
+            JsonNode all = info.path("all");
+            if (all.isArray() && !all.isEmpty()) {
+                diag.append(": ");
+                List<String> items = new ArrayList<>();
+                for (JsonNode c : all) {
+                    items.add(c.path("id").asString("?") + " [" + c.path("frame").asString("main") + "] "
+                            + c.path("w").asInt() + "x" + c.path("h").asInt()
+                            + " display=" + c.path("display").asString("?")
+                            + " visibility=" + c.path("visibility").asString("?"));
+                }
+                diag.append(String.join("; ", items));
+            }
+            return new ActionOutcome(step, "check_canvas", selector, false, diag.toString());
+        }
+
+        double vw = Math.max(1.0, info.path("vw").asDouble(1280));
+        double vh = Math.max(1.0, info.path("vh").asDouble(800));
+        double clipX = Math.clamp(chosen.path("x").asDouble(0), 0, vw - 1);
+        double clipY = Math.clamp(chosen.path("y").asDouble(0), 0, vh - 1);
+        double clipW = Math.clamp(chosen.path("rw").asDouble(1), 1, vw - clipX);
+        double clipH = Math.clamp(chosen.path("rh").asDouble(1), 1, vh - clipY);
+
+        BufferedImage frame1 = captureClipImage(cdp, clipX, clipY, clipW, clipH);
+        if (frame1 == null) {
+            return new ActionOutcome(step, "check_canvas", selector, false, "Falha ao capturar pixels do compositor para o canvas.");
+        }
+
+        CanvasPixelStats stats = analyzeCanvasPixels(frame1);
+        boolean is2d = chosen.path("is2d").asBoolean(true);
+        boolean shouldSampleSecondFrame = waitMs > 0
+                || (value != null && value.toLowerCase(Locale.ROOT).contains("animate"))
+                || !is2d;
+        Double frameDeltaPct = null;
+        if (shouldSampleSecondFrame) {
+            int gapMs = Math.clamp(waitMs > 0 ? waitMs : 450, 150, 2000);
+            Thread.sleep(gapMs);
+            BufferedImage frame2 = captureClipImage(cdp, clipX, clipY, clipW, clipH);
+            if (frame2 != null) {
+                frameDeltaPct = computeFrameDeltaPct(frame1, frame2);
+            }
+        }
+
+        String id = chosen.path("id").asString("(sem id)");
+        String frameLabel = chosen.path("frame").asString("main");
+        int w = chosen.path("w").asInt(0);
+        int h = chosen.path("h").asInt(0);
+        StringBuilder detail = new StringBuilder();
+        detail.append("id=").append(id)
+                .append(" [").append(frameLabel).append("] ")
+                .append(w).append("x").append(h)
+                .append(" (rect ").append(Math.round(clipW)).append("x").append(Math.round(clipH)).append(")")
+                .append(", ").append(is2d ? "2D" : "WebGL/non-2D")
+                .append(", visibleCanvases=").append(visibleCount).append("/").append(total)
+                .append(", hasNonUniformPixels=").append(stats.hasNonUniformPixels())
+                .append(", distinctColors=").append(stats.distinctColors())
+                .append(", nonBlackPct=").append(String.format(Locale.ROOT, "%.1f%%", stats.nonBlackPct()));
+        if (frameDeltaPct != null) {
+            detail.append(", frameDeltaPct=").append(String.format(Locale.ROOT, "%.1f%%", frameDeltaPct));
+        }
+        return new ActionOutcome(step, "check_canvas", selector, stats.hasNonUniformPixels(), detail.toString());
+    }
+
+    private record CanvasPixelStats(boolean hasNonUniformPixels, int distinctColors, double nonBlackPct) {
+    }
+
+    private BufferedImage captureClipImage(CdpSession cdp, double x, double y, double width, double height) throws Exception {
+        Map<String, Object> clip = new LinkedHashMap<>();
+        clip.put("x", x);
+        clip.put("y", y);
+        clip.put("width", width);
+        clip.put("height", height);
+        clip.put("scale", 1);
+        JsonNode shot = cdp.send("Page.captureScreenshot", Map.of(
+                "format", "png",
+                "fromSurface", true,
+                "clip", clip
+        ));
+        String base64 = shot.path("data").asString("");
+        if (base64.isBlank()) {
+            return null;
+        }
+        byte[] bytes = Base64.getDecoder().decode(base64);
+        return ImageIO.read(new ByteArrayInputStream(bytes));
+    }
+
+    private CanvasPixelStats analyzeCanvasPixels(BufferedImage img) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int gridX = Math.min(24, w);
+        int gridY = Math.min(24, h);
+        java.util.Set<Integer> distinct = new java.util.HashSet<>();
+        int nonBlack = 0;
+        int samples = 0;
+        for (int gx = 0; gx < gridX; gx++) {
+            for (int gy = 0; gy < gridY; gy++) {
+                int px = Math.min(w - 1, (int) ((gx + 0.5) * w / gridX));
+                int py = Math.min(h - 1, (int) ((gy + 0.5) * h / gridY));
+                int rgb = img.getRGB(px, py);
+                int r = (rgb >> 16) & 0xFF;
+                int g = (rgb >> 8) & 0xFF;
+                int b = rgb & 0xFF;
+                int qr = r / 8;
+                int qg = g / 8;
+                int qb = b / 8;
+                distinct.add((qr << 10) | (qg << 5) | qb);
+                if (r > 12 || g > 12 || b > 12) {
+                    nonBlack++;
+                }
+                samples++;
+            }
+        }
+        double pct = samples == 0 ? 0.0 : (nonBlack * 100.0 / samples);
+        return new CanvasPixelStats(distinct.size() > 1, distinct.size(), pct);
+    }
+
+    private double computeFrameDeltaPct(BufferedImage f1, BufferedImage f2) {
+        int w = Math.min(f1.getWidth(), f2.getWidth());
+        int h = Math.min(f1.getHeight(), f2.getHeight());
+        int gridX = Math.min(24, w);
+        int gridY = Math.min(24, h);
+        int changed = 0;
+        int samples = 0;
+        for (int gx = 0; gx < gridX; gx++) {
+            for (int gy = 0; gy < gridY; gy++) {
+                int px = Math.min(w - 1, (int) ((gx + 0.5) * w / gridX));
+                int py = Math.min(h - 1, (int) ((gy + 0.5) * h / gridY));
+                int c1 = f1.getRGB(px, py);
+                int c2 = f2.getRGB(px, py);
+                int dr = Math.abs(((c1 >> 16) & 0xFF) - ((c2 >> 16) & 0xFF));
+                int dg = Math.abs(((c1 >> 8) & 0xFF) - ((c2 >> 8) & 0xFF));
+                int db = Math.abs((c1 & 0xFF) - (c2 & 0xFF));
+                if (dr + dg + db > 15) {
+                    changed++;
+                }
+                samples++;
+            }
+        }
+        return samples == 0 ? 0.0 : (changed * 100.0 / samples);
+    }
+
+    private String truncateForDetail(String text, int maxChars) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() > maxChars ? text.substring(0, maxChars) + "..." : text;
     }
 
     private ActionOutcome runJsAction(CdpSession cdp, int step, String type, String target, String js) throws Exception {
@@ -727,8 +975,10 @@ public class BrowserInspectionService {
             List<ActionOutcome> actionOutcomes,
             List<String> consoleErrors,
             List<String> consoleWarnings,
+            List<String> consoleLogs,
             List<String> jsExceptions,
-            List<String> networkErrors
+            List<String> networkErrors,
+            List<String> networkResources
     ) {
         StringBuilder sb = new StringBuilder();
         sb.append("### Inspeção Web Headless\n");
@@ -764,6 +1014,18 @@ public class BrowserInspectionService {
                 sb.append("- ").append(w).append("\n");
             }
         }
+        if (consoleLogs != null && !consoleLogs.isEmpty()) {
+            sb.append("\n#### Console Logs (").append(consoleLogs.size()).append(")\n");
+            for (String entry : consoleLogs.stream().limit(25).toList()) {
+                sb.append("- ").append(entry).append("\n");
+            }
+        }
+        if (networkResources != null && !networkResources.isEmpty()) {
+            sb.append("\n#### Recursos de Rede Carregados (").append(networkResources.size()).append(")\n");
+            for (String res : networkResources.stream().limit(25).toList()) {
+                sb.append("- ").append(res).append("\n");
+            }
+        }
 
         if (actionOutcomes != null && !actionOutcomes.isEmpty()) {
             sb.append("\n#### Ações Interativas Executadas\n");
@@ -793,6 +1055,7 @@ public class BrowserInspectionService {
                     .append(", inputs=").append(counts.path("inputs").asInt())
                     .append(", forms=").append(counts.path("forms").asInt())
                     .append(", canvases=").append(counts.path("canvases").asInt())
+                    .append(" (visible=").append(counts.path("visibleCanvases").asInt()).append(")")
                     .append(", images=").append(counts.path("images").asInt())
                     .append(", brokenImages=").append(counts.path("brokenImages").asInt())
                     .append(", visibleInteractive=").append(counts.path("visibleInteractive").asInt())
@@ -920,8 +1183,10 @@ public class BrowserInspectionService {
         final AtomicReference<Integer> mainDocumentStatus = new AtomicReference<>();
         final List<String> consoleErrors = new CopyOnWriteArrayList<>();
         final List<String> consoleWarnings = new CopyOnWriteArrayList<>();
+        final List<String> consoleLogs = new CopyOnWriteArrayList<>();
         final List<String> jsExceptions = new CopyOnWriteArrayList<>();
         final List<String> networkErrors = new CopyOnWriteArrayList<>();
+        final List<String> networkResources = new CopyOnWriteArrayList<>();
 
         private CdpSession(WebSocket webSocket, ObjectMapper objectMapper, Duration defaultTimeout) {
             this.webSocket = webSocket;
@@ -1033,12 +1298,16 @@ public class BrowserInspectionService {
                     case "Page.loadEventFired" -> loadFutureRef.get().complete(null);
                     case "Runtime.consoleAPICalled" -> {
                         String type = params.path("type").asString("");
-                        if ("error".equals(type) || "warning".equals(type)) {
+                        if ("error".equals(type) || "warning".equals(type) || "log".equals(type) || "info".equals(type) || "debug".equals(type)) {
                             String text = formatConsoleArgs(params.path("args"));
-                            if ("error".equals(type)) {
-                                consoleErrors.add(text);
-                            } else {
-                                consoleWarnings.add(text);
+                            if (!text.isBlank()) {
+                                if ("error".equals(type)) {
+                                    consoleErrors.add(text);
+                                } else if ("warning".equals(type)) {
+                                    consoleWarnings.add(text);
+                                } else if (consoleLogs.size() < 30) {
+                                    consoleLogs.add("[" + type + "] " + (text.length() > 300 ? text.substring(0, 300) + "..." : text));
+                                }
                             }
                         }
                     }
@@ -1067,6 +1336,11 @@ public class BrowserInspectionService {
                         }
                         if (status >= 400) {
                             networkErrors.add("HTTP " + status + " " + resp.path("statusText").asString("") + " — " + url);
+                        }
+                        if (networkResources.size() < 30 && isRelevantNetworkResource(type, url)) {
+                            String mime = resp.path("mimeType").asString("?");
+                            String shortUrl = url.length() > 140 ? url.substring(0, 140) + "..." : url;
+                            networkResources.add("HTTP " + status + " [" + mime + "] " + shortUrl);
                         }
                     }
                     case "Network.loadingFailed" -> {
@@ -1100,6 +1374,19 @@ public class BrowserInspectionService {
                 }
             }
             return String.join(" ", parts).trim();
+        }
+
+        private static boolean isRelevantNetworkResource(String type, String url) {
+            if (url == null || url.isBlank() || url.startsWith("data:") || url.startsWith("blob:")) {
+                return false;
+            }
+            if ("Script".equals(type) || "XHR".equals(type) || "Fetch".equals(type)) {
+                return true;
+            }
+            String lower = url.toLowerCase(Locale.ROOT);
+            return lower.contains(".js") || lower.contains(".mjs") || lower.contains(".wasm")
+                    || lower.contains(".sfc") || lower.contains(".smc") || lower.contains(".zip")
+                    || lower.contains(".bin") || lower.contains(".json") || lower.contains("/api/");
         }
 
         private static String firstLine(String text) {
