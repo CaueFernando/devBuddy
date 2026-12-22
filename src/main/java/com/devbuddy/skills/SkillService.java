@@ -111,6 +111,37 @@ public class SkillService {
                 .findFirst();
     }
 
+    public Set<String> listInstalledSkillIdsLower() {
+        Set<String> ids = new LinkedHashSet<>();
+        for (SkillInfo skill : listSkills()) {
+            if (skill.id() != null && !skill.id().isBlank()) {
+                ids.add(skill.id().trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return ids;
+    }
+
+    public String buildCompactInstalledIdsLine() {
+        List<SkillInfo> all = listSkills();
+        if (all.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (SkillInfo skill : all) {
+            String id = skill.id() == null ? "" : skill.id().trim();
+            if (id.isEmpty()) {
+                continue;
+            }
+            String token = sb.isEmpty() ? id : ", " + id;
+            if (sb.length() + token.length() > 900) {
+                sb.append(", ...");
+                break;
+            }
+            sb.append(token);
+        }
+        return sb.toString();
+    }
+
     /**
      * Reads a skill's instructions or one of its companion files safely (no path traversal).
      */

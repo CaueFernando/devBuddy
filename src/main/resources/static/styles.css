@@ -2784,3 +2784,368 @@ a.btn {
     justify-content: space-between;
     gap: 10px;
 }
+
+/* ---------- Skill Discovery Approval Modal (skills.sh) ---------- */
+
+.modal-dialog-md {
+    width: min(640px, 94vw);
+}
+
+.skill-discovery-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.skill-discovery-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.skill-discovery-bulk-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.skill-discovery-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+
+.skill-discovery-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.skill-discovery-item:hover {
+    border-color: var(--border-hover);
+    background: var(--bg-elevated);
+}
+
+.skill-discovery-item.checked {
+    border-color: rgba(79, 140, 255, 0.55);
+    background: rgba(79, 140, 255, 0.08);
+}
+
+.skill-discovery-item input[type="checkbox"] {
+    margin-top: 3px;
+    accent-color: var(--accent);
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+
+.skill-discovery-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.skill-discovery-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.skill-discovery-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.skill-installs-badge {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+    color: #86efac;
+}
+
+.skill-discovery-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
+.skill-discovery-meta code {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #a9b8d4;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.skill-discovery-link {
+    color: #7ab0ff;
+    text-decoration: none;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.skill-discovery-link:hover {
+    text-decoration: underline;
+}
+
+.skill-discovery-timer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px 2px 9px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fcd34d;
+    font-family: var(--mono);
+    font-size: 11px;
+}
+
+.skill-discovery-pause-btn {
+    padding: 1px 4px;
+    font-size: 11px;
+    line-height: 1;
+}
+
+/* ---------- Structured Chat Cards (Replan / Plan / Router / Verdict) ---------- */
+
+.chat-struct-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(18, 22, 34, 0.92);
+    border: 1px solid rgba(120, 148, 210, 0.22);
+    margin: 4px 0;
+}
+
+.chat-struct-card.chat-struct-compact {
+    gap: 7px;
+    padding: 10px 12px;
+}
+
+.chat-struct-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.chat-struct-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #e2ebff;
+}
+
+.chat-struct-header .chat-open-spec-btn {
+    margin-left: auto;
+}
+
+.chat-struct-reason {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text);
+}
+
+.chat-struct-callout {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(79, 140, 255, 0.09);
+    border-left: 3px solid rgba(79, 140, 255, 0.65);
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #dbe8ff;
+}
+
+.chat-struct-callout.arch {
+    background: rgba(167, 139, 250, 0.09);
+    border-left-color: rgba(167, 139, 250, 0.65);
+}
+
+.chat-struct-answer {
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+}
+
+.chat-milestone-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.chat-milestone-item {
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.chat-milestone-top {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.chat-milestone-idx {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(167, 139, 250, 0.16);
+    border: 1px solid rgba(167, 139, 250, 0.3);
+    color: #c4b5fd;
+    flex-shrink: 0;
+}
+
+.chat-milestone-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: #eef3ff;
+    line-height: 1.35;
+}
+
+.chat-milestone-obj {
+    font-size: 12px;
+    line-height: 1.5;
+    color: #bcc8de;
+}
+
+.chat-milestone-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+}
+
+.chat-milestone-cmd {
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.chat-milestone-details {
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
+.chat-milestone-details summary {
+    cursor: pointer;
+    user-select: none;
+    color: #8eb2f5;
+    font-weight: 500;
+}
+
+.chat-milestone-details-body {
+    margin-top: 5px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    line-height: 1.45;
+    color: #b7c4db;
+}
+
+.chat-req-tasks {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 3px;
+    padding-left: 4px;
+}
+
+.chat-req-task-line {
+    font-size: 11.5px;
+    color: #b7c4db;
+    line-height: 1.45;
+}
+
+.chat-clarify-opts {
+    margin: 2px 0 0 18px;
+    padding: 0;
+    font-size: 12px;
+    color: #c7d2e8;
+}
+
+.chat-verdict-row {
+    margin-bottom: 8px;
+}
+
+.chat-verdict-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+.chat-verdict-pill.ok {
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    color: #86efac;
+}
+
+.chat-verdict-pill.warn {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fcd34d;
+}
+
+.chat-raw-json-details {
+    margin-top: 2px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    padding-top: 6px;
+}
+
+.chat-raw-json-details > summary {
+    cursor: pointer;
+    user-select: none;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.chat-raw-json-details > summary:hover {
+    color: var(--text);
+}
+
+.chat-raw-json-details .code-block-wrap {
+    margin-top: 6px;
+    margin-bottom: 0;
+}

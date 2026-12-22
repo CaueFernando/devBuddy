@@ -33,6 +33,7 @@ const state = {
     reviewOnlyAtEnd: true,
     userInteractionTimeoutSeconds: 30,
     interactionTimers: new Map(),
+    activeSkillDiscovery: null,
     lastPromptTokens: 0,
     inferenceStats: {
         orchestratorInferences: 0,
@@ -58,8 +59,6 @@ const els = {
     refreshStatusBtn: document.getElementById("refreshStatusBtn"),
     githubConnectBtn: document.getElementById("githubConnectBtn"),
     githubStatusText: document.getElementById("githubStatusText"),
-    plannerModelSelect: document.getElementById("plannerModelSelect"),
-    reviewerModelSelect: document.getElementById("reviewerModelSelect"),
     modelSelect: document.getElementById("modelSelect"),
     newProjectBtn: document.getElementById("newProjectBtn"),
     chooseWorkspaceBtn: document.getElementById("chooseWorkspaceBtn"),
@@ -143,6 +142,17 @@ const els = {
     imageLightbox: document.getElementById("imageLightbox"),
     lightboxImg: document.getElementById("lightboxImg"),
     closeLightboxBtn: document.getElementById("closeLightboxBtn"),
+    skillDiscoveryModal: document.getElementById("skillDiscoveryModal"),
+    closeSkillDiscoveryModalBtn: document.getElementById("closeSkillDiscoveryModalBtn"),
+    skillDiscoveryTimerWrap: document.getElementById("skillDiscoveryTimerWrap"),
+    skillDiscoveryCountdown: document.getElementById("skillDiscoveryCountdown"),
+    pauseSkillDiscoveryTimerBtn: document.getElementById("pauseSkillDiscoveryTimerBtn"),
+    skillDiscoveryQueriesHint: document.getElementById("skillDiscoveryQueriesHint"),
+    skillDiscoverySelectAllBtn: document.getElementById("skillDiscoverySelectAllBtn"),
+    skillDiscoveryClearAllBtn: document.getElementById("skillDiscoveryClearAllBtn"),
+    skillDiscoveryList: document.getElementById("skillDiscoveryList"),
+    skipSkillDiscoveryBtn: document.getElementById("skipSkillDiscoveryBtn"),
+    confirmSkillDiscoveryBtn: document.getElementById("confirmSkillDiscoveryBtn"),
     liveFocusBar: document.getElementById("liveFocusBar"),
     focusCategoryBadge: document.getElementById("focusCategoryBadge"),
     focusDetailText: document.getElementById("focusDetailText"),
@@ -322,10 +332,11 @@ function bindEvents() {
 
     const syncSessionConfig = () => {
         syncTogglePills();
+        const selectedModel = els.modelSelect.value || "";
         patchActiveSession({
-            model: els.modelSelect.value,
-            plannerModel: els.plannerModelSelect.value,
-            reviewerModel: els.reviewerModelSelect ? els.reviewerModelSelect.value : "",
+            model: selectedModel,
+            plannerModel: selectedModel,
+            reviewerModel: selectedModel,
             workspacePath: state.currentWorkspacePath,
             mode: els.modeSelect.value,
             autoApproveWrites: els.autoApproveWrites.checked,
@@ -335,8 +346,6 @@ function bindEvents() {
     };
 
     els.modelSelect.addEventListener("change", syncSessionConfig);
-    els.plannerModelSelect.addEventListener("change", syncSessionConfig);
-    if (els.reviewerModelSelect) els.reviewerModelSelect.addEventListener("change", syncSessionConfig);
     els.modeSelect.addEventListener("change", syncSessionConfig);
     els.autoApproveWrites.addEventListener("change", syncSessionConfig);
     els.autoApproveCommands.addEventListener("change", syncSessionConfig);
@@ -477,10 +486,69 @@ function bindEvents() {
         }
     });
 
+    if (els.closeSkillDiscoveryModalBtn) {
+        els.closeSkillDiscoveryModalBtn.addEventListener("click", closeSkillDiscoveryModal);
+    }
+    if (els.skillDiscoveryModal) {
+        els.skillDiscoveryModal.addEventListener("click", (e) => {
+            if (e.target === els.skillDiscoveryModal) {
+                closeSkillDiscoveryModal();
+            }
+        });
+    }
+    if (els.pauseSkillDiscoveryTimerBtn) {
+        els.pauseSkillDiscoveryTimerBtn.addEventListener("click", () => {
+            state.activeSkillDiscovery?.pauseTimerOnce?.();
+        });
+    }
+    if (els.skillDiscoverySelectAllBtn) {
+        els.skillDiscoverySelectAllBtn.addEventListener("click", () => {
+            state.activeSkillDiscovery?.pauseTimerOnce?.();
+            els.skillDiscoveryList?.querySelectorAll("input[type='checkbox']").forEach((cb) => {
+                cb.checked = true;
+                cb.closest(".skill-discovery-item")?.classList.add("checked");
+            });
+            updateSkillDiscoveryConfirmBtn();
+        });
+    }
+    if (els.skillDiscoveryClearAllBtn) {
+        els.skillDiscoveryClearAllBtn.addEventListener("click", () => {
+            state.activeSkillDiscovery?.pauseTimerOnce?.();
+            els.skillDiscoveryList?.querySelectorAll("input[type='checkbox']").forEach((cb) => {
+                cb.checked = false;
+                cb.closest(".skill-discovery-item")?.classList.remove("checked");
+            });
+            updateSkillDiscoveryConfirmBtn();
+        });
+    }
+    if (els.skipSkillDiscoveryBtn) {
+        els.skipSkillDiscoveryBtn.addEventListener("click", () => {
+            const active = state.activeSkillDiscovery;
+            if (!active) return;
+            closeSkillDiscoveryModal();
+            active.submit?.("skip", "");
+        });
+    }
+    if (els.confirmSkillDiscoveryBtn) {
+        els.confirmSkillDiscoveryBtn.addEventListener("click", () => {
+            const active = state.activeSkillDiscovery;
+            if (!active) return;
+            const selected = getSelectedSkillDiscoverySources();
+            closeSkillDiscoveryModal();
+            if (selected.length === 0) {
+                active.submit?.("skip", "");
+            } else {
+                active.submit?.("install", JSON.stringify(selected));
+            }
+        });
+    }
+
     document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
             if (!els.imageLightbox.classList.contains("hidden")) {
                 closeLightbox();
+            } else if (els.skillDiscoveryModal && !els.skillDiscoveryModal.classList.contains("hidden")) {
+                closeSkillDiscoveryModal();
             } else if (els.specDocsModal && !els.specDocsModal.classList.contains("hidden")) {
                 closeSpecDocsModal();
             } else if (!els.folderModal.classList.contains("hidden")) {
@@ -513,56 +581,21 @@ async function loadSystemStatus() {
         }
 
         const currentSelection = els.modelSelect.value;
-        const currentPlannerSelection = els.plannerModelSelect.value;
-        const currentReviewerSelection = els.reviewerModelSelect ? els.reviewerModelSelect.value : "";
         els.modelSelect.innerHTML = `<option value="">(automático)</option>`;
-        els.plannerModelSelect.innerHTML = `<option value="">(mesmo do Dev)</option>`;
-        if (els.reviewerModelSelect) {
-            els.reviewerModelSelect.innerHTML = `<option value="">(mesmo do Orq)</option><option value="__worker__">(mesmo do Dev)</option>`;
-        }
         for (const m of status.models || []) {
             const opt = document.createElement("option");
             opt.value = m.id;
             opt.textContent = m.id;
             els.modelSelect.appendChild(opt);
-
-            const pOpt = document.createElement("option");
-            pOpt.value = m.id;
-            pOpt.textContent = m.id;
-            els.plannerModelSelect.appendChild(pOpt);
-
-            if (els.reviewerModelSelect) {
-                const rOpt = document.createElement("option");
-                rOpt.value = m.id;
-                rOpt.textContent = m.id;
-                els.reviewerModelSelect.appendChild(rOpt);
-            }
         }
+        const preferredDefault = status.workerModel || status.defaultModel || status.plannerModel || "";
         if (currentSelection) {
             ensureSelectOption(els.modelSelect, currentSelection);
             els.modelSelect.value = currentSelection;
-        } else if (status.workerModel) {
-            const match = (status.models || []).some((m) => m.id === status.workerModel);
+        } else if (preferredDefault) {
+            const match = (status.models || []).some((m) => m.id === preferredDefault);
             if (match) {
-                els.modelSelect.value = status.workerModel;
-            }
-        }
-        if (currentPlannerSelection) {
-            ensureSelectOption(els.plannerModelSelect, currentPlannerSelection);
-            els.plannerModelSelect.value = currentPlannerSelection;
-        } else if (status.plannerModel) {
-            const match = (status.models || []).some((m) => m.id === status.plannerModel);
-            if (match) {
-                els.plannerModelSelect.value = status.plannerModel;
-            }
-        }
-        if (els.reviewerModelSelect && currentReviewerSelection) {
-            ensureSelectOption(els.reviewerModelSelect, currentReviewerSelection);
-            els.reviewerModelSelect.value = currentReviewerSelection;
-        } else if (els.reviewerModelSelect && status.reviewerModel) {
-            const match = (status.models || []).some((m) => m.id === status.reviewerModel);
-            if (match) {
-                els.reviewerModelSelect.value = status.reviewerModel;
+                els.modelSelect.value = preferredDefault;
             }
         }
         await loadSkillsCatalog();
@@ -647,13 +680,14 @@ async function loadSessions() {
 }
 
 async function createNewSession() {
+    const selectedModel = els.modelSelect.value || "";
     const created = await api("/api/sessions", {
         method: "POST",
         body: JSON.stringify({
             workspacePath: state.currentWorkspacePath || state.systemStatus?.defaultWorkspace || "",
-            model: els.modelSelect.value || "",
-            plannerModel: els.plannerModelSelect.value || "",
-            reviewerModel: els.reviewerModelSelect ? (els.reviewerModelSelect.value || "") : "",
+            model: selectedModel,
+            plannerModel: selectedModel,
+            reviewerModel: selectedModel,
             webAccessEnabled: els.webAccessEnabled.checked
         })
     });
@@ -739,25 +773,12 @@ function applySessionSummary(s) {
     state.currentGitRemoteUrl = s.gitRemoteUrl || null;
     updateWorkspaceButtonLabel(state.currentWorkspacePath);
     updateGitHubWorkspaceButtons(state.currentGitRemoteUrl);
-    if (s.model) {
-        ensureSelectOption(els.modelSelect, s.model);
-        els.modelSelect.value = s.model;
+    const sessionModel = s.model || s.plannerModel || "";
+    if (sessionModel) {
+        ensureSelectOption(els.modelSelect, sessionModel);
+        els.modelSelect.value = sessionModel;
     } else {
         els.modelSelect.value = "";
-    }
-    if (s.plannerModel) {
-        ensureSelectOption(els.plannerModelSelect, s.plannerModel);
-        els.plannerModelSelect.value = s.plannerModel;
-    } else {
-        els.plannerModelSelect.value = "";
-    }
-    if (els.reviewerModelSelect) {
-        if (s.reviewerModel) {
-            ensureSelectOption(els.reviewerModelSelect, s.reviewerModel);
-            els.reviewerModelSelect.value = s.reviewerModel;
-        } else {
-            els.reviewerModelSelect.value = "";
-        }
     }
     els.modeSelect.value = s.mode === "DIRECT" ? "DIRECT" : "AUTONOMOUS_GOAL";
     els.autoApproveWrites.checked = !!s.autoApproveWrites;
@@ -1405,6 +1426,7 @@ function connectEventStream(sessionId) {
         "interaction_required",
         "interaction_timer_paused",
         "interaction_resolved",
+        "skills_updated",
         "subagent_started",
         "subagent_finished",
         "inference_metrics",
@@ -1771,6 +1793,23 @@ function handleAgentEvent(ev, isReplay) {
             markInteractionResolved(d);
             break;
 
+        case "skills_updated": {
+            if (!isReplay) {
+                loadSkillsCatalog();
+            }
+            const installed = Array.isArray(d.installed) ? d.installed : [];
+            const failed = Array.isArray(d.failed) ? d.failed : [];
+            if (installed.length > 0) {
+                appendNotice("info", `🧩 Skill(s) instalada(s) de skills.sh: ${installed.join(", ")} (total no catálogo: ${d.totalSkills ?? "—"}).`);
+                shouldScroll = true;
+            }
+            if (failed.length > 0) {
+                appendNotice("warn", `⚠️ Falha ao instalar skill(s): ${failed.join("; ")}`);
+                shouldScroll = true;
+            }
+            break;
+        }
+
         case "subagent_started":
             state.subagents.set(ev.agentName, { role: d.role, task: d.task, done: false });
             renderSubagents();
@@ -1850,8 +1889,8 @@ function flushActiveTypewriter() {
     const { timerId, bodyEl, fullText } = state.activeTypewriter;
     clearInterval(timerId);
     state.activeTypewriter = null;
-    bodyEl.innerHTML = renderMarkdown(fullText);
-    wireCopyButtons(bodyEl);
+    bodyEl.innerHTML = renderAssistantContent(fullText);
+    enhanceRenderedContent(bodyEl);
 }
 
 function updateWorkspaceButtonLabel(path) {
@@ -2107,7 +2146,7 @@ async function submitNewProject() {
                 privateRepo,
                 createSession: true,
                 model: els.modelSelect.value || "",
-                plannerModel: els.plannerModelSelect.value || "",
+                plannerModel: els.modelSelect.value || "",
                 mode: els.modeSelect.value || "AUTONOMOUS_GOAL"
             })
         });
@@ -2641,9 +2680,12 @@ function appendMessageCard(kind, roleOrActor, content, rawTextOnly, images = [])
     bodyEl.className = "md-body";
     if (rawTextOnly) {
         bodyEl.textContent = content;
+    } else if (kind === "assistant") {
+        bodyEl.innerHTML = renderAssistantContent(content);
+        enhanceRenderedContent(bodyEl);
     } else {
         bodyEl.innerHTML = renderMarkdown(content);
-        wireCopyButtons(bodyEl);
+        enhanceRenderedContent(bodyEl);
     }
 
     card.appendChild(roleEl);
@@ -2714,15 +2756,15 @@ function finalizeAssistantMessage(actor, fullContent, isReplay) {
     flushActiveTypewriter();
     const text = fullContent || state.streamingAssistantText;
     if (state.streamingAssistantNode) {
-        state.streamingAssistantNode.innerHTML = renderMarkdown(text);
-        wireCopyButtons(state.streamingAssistantNode);
+        state.streamingAssistantNode.innerHTML = renderAssistantContent(text);
+        enhanceRenderedContent(state.streamingAssistantNode);
         state.streamingAssistantNode = null;
         state.streamingAssistantText = "";
         return;
     }
     if (!text) return;
 
-    if (isReplay) {
+    if (isReplay || isStructuredJsonMessage(text)) {
         appendMessageCard("assistant", actor, text, false);
         return;
     }
@@ -2917,12 +2959,19 @@ function appendInteractionCard(d, isReplay) {
         ? "🎨 Avaliação Visual"
         : d.stage === "spec_approval"
             ? "📐 Aprovação da Especificação"
-            : d.stage === "escalation"
-                ? "⚠️ Intervenção Necessária"
-                : "💬 Esclarecimento";
+            : d.stage === "skill_discovery"
+                ? "🧩 Descoberta de Skills (skills.sh)"
+                : d.stage === "escalation"
+                    ? "⚠️ Intervenção Necessária"
+                    : "💬 Esclarecimento";
+    const isSkillDiscovery = d.stage === "skill_discovery"
+        && Array.isArray(d.metadata?.candidates)
+        && d.metadata.candidates.length > 0;
     const openSpecBtnHtml = d.stage === "spec_approval"
         ? `<div class="interaction-open-spec-row"><button type="button" class="btn btn-secondary btn-sm interaction-open-spec-btn">📄 Abrir Docs &amp; Wireframe</button></div>`
-        : "";
+        : isSkillDiscovery
+            ? `<div class="interaction-open-spec-row"><button type="button" class="btn btn-secondary btn-sm interaction-open-skills-btn">🧩 Abrir seleção de skills (${d.metadata.candidates.length})</button></div>`
+            : "";
 
     const thumbsHtml = Array.isArray(d.images) && d.images.length > 0
         ? `<div class="interaction-thumbs">${d.images.map((src, i) =>
@@ -2977,6 +3026,12 @@ function appendInteractionCard(d, isReplay) {
         openSpecBtn.addEventListener("click", () => {
             pauseTimerOnce();
             openSpecDocsModal();
+        });
+    }
+    const openSkillsBtn = card.querySelector(".interaction-open-skills-btn");
+    if (openSkillsBtn) {
+        openSkillsBtn.addEventListener("click", () => {
+            openSkillDiscoveryModal(d, pauseTimerOnce, submit, hasTimer);
         });
     }
 
@@ -3058,6 +3113,9 @@ function appendInteractionCard(d, isReplay) {
             const remSec = Math.ceil(remMs / 1000);
             if (numEl) numEl.textContent = `${remSec}s`;
             if (fillEl) fillEl.style.width = `${Math.round((remMs / totalMs) * 100)}%`;
+            if (state.activeSkillDiscovery?.interactionId === id && !state.activeSkillDiscovery.timerPaused && els.skillDiscoveryCountdown) {
+                els.skillDiscoveryCountdown.textContent = `${remSec}s`;
+            }
             if (remMs <= 0) {
                 clearInteractionTimer(id);
             }
@@ -3066,6 +3124,132 @@ function appendInteractionCard(d, isReplay) {
         const intervalId = setInterval(tick, 250);
         state.interactionTimers.set(id, intervalId);
     }
+
+    if (isSkillDiscovery && !isReplay) {
+        openSkillDiscoveryModal(d, pauseTimerOnce, submit, hasTimer);
+    }
+}
+
+function getSelectedSkillDiscoverySources() {
+    if (!els.skillDiscoveryList) return [];
+    const selected = [];
+    els.skillDiscoveryList.querySelectorAll("input[type='checkbox']:checked").forEach((cb) => {
+        if (cb.value) selected.push(cb.value);
+    });
+    return selected;
+}
+
+function updateSkillDiscoveryConfirmBtn() {
+    if (!els.confirmSkillDiscoveryBtn) return;
+    const count = getSelectedSkillDiscoverySources().length;
+    els.confirmSkillDiscoveryBtn.textContent = count > 0
+        ? `Instalar selecionadas (${count}) e continuar`
+        : "Continuar sem instalar";
+}
+
+function openSkillDiscoveryModal(d, pauseTimerOnce, submit, hasTimer) {
+    if (!els.skillDiscoveryModal || !els.skillDiscoveryList) return;
+    const candidates = Array.isArray(d.metadata?.candidates) ? d.metadata.candidates : [];
+    const queries = Array.isArray(d.metadata?.queries) ? d.metadata.queries : [];
+
+    state.activeSkillDiscovery = {
+        interactionId: d.interactionId,
+        pauseTimerOnce,
+        submit,
+        timerPaused: false
+    };
+
+    if (els.skillDiscoveryQueriesHint) {
+        els.skillDiscoveryQueriesHint.textContent = queries.length > 0
+            ? `Consultas: ${queries.join(", ")}`
+            : `${candidates.length} skill(s) sugerida(s)`;
+    }
+
+    if (els.skillDiscoveryTimerWrap) {
+        const showTimer = !!hasTimer && state.interactionTimers.has(d.interactionId);
+        els.skillDiscoveryTimerWrap.classList.toggle("hidden", !showTimer);
+        if (showTimer && els.skillDiscoveryCountdown && d.expiresAtEpochMs) {
+            const remSec = Math.max(0, Math.ceil((Number(d.expiresAtEpochMs) - Date.now()) / 1000));
+            els.skillDiscoveryCountdown.textContent = `${remSec}s`;
+        }
+        if (els.pauseSkillDiscoveryTimerBtn) {
+            els.pauseSkillDiscoveryTimerBtn.classList.toggle("hidden", !showTimer);
+        }
+    }
+
+    els.skillDiscoveryList.innerHTML = "";
+    candidates.forEach((cand) => {
+        const row = document.createElement("label");
+        row.className = "skill-discovery-item" + (cand.recommended ? " checked" : "");
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = cand.source || "";
+        cb.checked = !!cand.recommended;
+        cb.addEventListener("change", () => {
+            pauseTimerOnce?.();
+            row.classList.toggle("checked", cb.checked);
+            updateSkillDiscoveryConfirmBtn();
+        });
+
+        const info = document.createElement("div");
+        info.className = "skill-discovery-info";
+
+        const top = document.createElement("div");
+        top.className = "skill-discovery-top";
+        const nameEl = document.createElement("span");
+        nameEl.className = "skill-discovery-name";
+        nameEl.textContent = cand.skillName || cand.source || "skill";
+        top.appendChild(nameEl);
+
+        if (cand.recommended) {
+            const rec = document.createElement("span");
+            rec.className = "interaction-rec-badge";
+            rec.textContent = "Recomendada";
+            top.appendChild(rec);
+        }
+
+        if (cand.installsLabel) {
+            const badge = document.createElement("span");
+            badge.className = "skill-installs-badge";
+            badge.textContent = cand.installsLabel;
+            top.appendChild(badge);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "skill-discovery-meta";
+        const repoEl = document.createElement("code");
+        repoEl.textContent = cand.repo || "";
+        meta.appendChild(repoEl);
+
+        if (cand.url && /^https:\/\/skills\.sh\//i.test(cand.url)) {
+            const link = document.createElement("a");
+            link.className = "skill-discovery-link";
+            link.href = cand.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = "skills.sh ↗";
+            link.addEventListener("click", (e) => {
+                e.stopPropagation();
+                pauseTimerOnce?.();
+            });
+            meta.appendChild(link);
+        }
+
+        info.appendChild(top);
+        info.appendChild(meta);
+        row.appendChild(cb);
+        row.appendChild(info);
+        els.skillDiscoveryList.appendChild(row);
+    });
+
+    updateSkillDiscoveryConfirmBtn();
+    els.skillDiscoveryModal.classList.remove("hidden");
+}
+
+function closeSkillDiscoveryModal() {
+    if (!els.skillDiscoveryModal) return;
+    els.skillDiscoveryModal.classList.add("hidden");
 }
 
 function clearInteractionTimer(interactionId) {
@@ -3086,6 +3270,15 @@ function updateTimerPausedUi(card) {
 function markInteractionTimerPaused(d) {
     if (!d?.interactionId) return;
     clearInteractionTimer(d.interactionId);
+    if (state.activeSkillDiscovery?.interactionId === d.interactionId) {
+        state.activeSkillDiscovery.timerPaused = true;
+        if (els.skillDiscoveryCountdown) {
+            els.skillDiscoveryCountdown.textContent = "Pausado";
+        }
+        if (els.pauseSkillDiscoveryTimerBtn) {
+            els.pauseSkillDiscoveryTimerBtn.classList.add("hidden");
+        }
+    }
     const card = els.timeline.querySelector(`.interaction-card[data-interaction-id="${d.interactionId}"]`);
     if (card) {
         updateTimerPausedUi(card);
@@ -3095,6 +3288,10 @@ function markInteractionTimerPaused(d) {
 function markInteractionResolved(d) {
     if (!d?.interactionId) return;
     clearInteractionTimer(d.interactionId);
+    if (state.activeSkillDiscovery?.interactionId === d.interactionId) {
+        closeSkillDiscoveryModal();
+        state.activeSkillDiscovery = null;
+    }
     const card = els.timeline.querySelector(`.interaction-card[data-interaction-id="${d.interactionId}"]`);
     if (!card) return;
     const actions = card.querySelector(".interaction-actions");
@@ -3106,7 +3303,18 @@ function markInteractionResolved(d) {
             : d.timedOut
                 ? "⏱ Timeout — aplicada recomendada: "
                 : "Decisão do usuário: ";
-        const customSuffix = d.customText ? ` — "${escapeHtml(d.customText)}"` : "";
+        let formattedCustom = d.customText || "";
+        if (formattedCustom.trim().startsWith("[")) {
+            try {
+                const parsed = JSON.parse(formattedCustom);
+                if (Array.isArray(parsed)) {
+                    formattedCustom = `${parsed.length} skill(s): ${parsed.join(", ")}`;
+                }
+            } catch {
+                // Keep raw text if not JSON array.
+            }
+        }
+        const customSuffix = formattedCustom ? ` — "${escapeHtml(formattedCustom)}"` : "";
         actions.innerHTML = `<span class="tool-badge ${badgeClass}">${prefix}${escapeHtml(label)}${customSuffix}</span>`;
     }
 }
@@ -3294,6 +3502,279 @@ function formatInline(line) {
         .replace(/~~([^~]+)~~/g, "<del>$1</del>")
         .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
     return formatted.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || "");
+}
+
+function extractStructuredJsonPayload(text) {
+    if (!text || typeof text !== "string") return null;
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+
+    // 1) Pure raw JSON object or array
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object") {
+                return { before: "", parsed, rawJson: trimmed, after: "" };
+            }
+        } catch {
+            // Fall through to fenced check or Markdown.
+        }
+    }
+
+    // 2) Fenced ```json { ... } ``` (with optional prose before/after)
+    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/i;
+    const match = trimmed.match(fenceRegex);
+    if (match && match.index !== undefined) {
+        const inner = match[1].trim();
+        if ((inner.startsWith("{") && inner.endsWith("}")) || (inner.startsWith("[") && inner.endsWith("]"))) {
+            try {
+                const parsed = JSON.parse(inner);
+                if (parsed && typeof parsed === "object") {
+                    const before = trimmed.slice(0, match.index).trim();
+                    const after = trimmed.slice(match.index + match[0].length).trim();
+                    return { before, parsed, rawJson: inner, after };
+                }
+            } catch {
+                // Invalid JSON inside fence; render as normal Markdown.
+            }
+        }
+    }
+
+    return null;
+}
+
+function isStructuredJsonMessage(text) {
+    return extractStructuredJsonPayload(text) !== null;
+}
+
+function renderRawJsonDetails(obj, openByDefault = false) {
+    const pretty = JSON.stringify(obj, null, 2);
+    const codeHtml = `<div class="code-block-wrap"><div class="code-block-header"><span class="code-lang-label">json</span><button type="button" class="code-copy-btn">Copiar</button></div><pre><code class="language-json">${escapeHtml(pretty)}</code></pre></div>`;
+    return `<details class="chat-raw-json-details"${openByDefault ? " open" : ""}><summary>Ver JSON bruto</summary>${codeHtml}</details>`;
+}
+
+function renderMilestoneItemHtml(m, idx) {
+    const title = m?.title || m?.id || `Marco ${idx + 1}`;
+    const obj = m?.objective || m?.description || "";
+    const files = Array.isArray(m?.targetFiles) ? m.targetFiles.filter(Boolean) : [];
+    const cmd = m?.verificationCommand ? String(m.verificationCommand).trim() : "";
+    const criteria = m?.acceptanceCriteria ? String(m.acceptanceCriteria).trim() : "";
+    const techSpec = m?.technicalSpec ? String(m.technicalSpec).trim() : "";
+
+    const filesHtml = files.length > 0
+        ? `<div class="spec-file-chips">${files.map(f => `<span class="spec-file-chip">${escapeHtml(String(f))}</span>`).join("")}</div>`
+        : "";
+    const cmdHtml = cmd
+        ? `<div class="chat-milestone-meta"><span class="chat-milestone-cmd" title="Comando de verificação">🧪 <code>${escapeHtml(cmd)}</code></span></div>`
+        : "";
+    const detailsBody = [];
+    if (criteria) {
+        detailsBody.push(`<div><strong>Critério de aceite:</strong> ${formatInline(escapeHtml(criteria))}</div>`);
+    }
+    if (techSpec) {
+        detailsBody.push(`<div><strong>Detalhes técnicos:</strong> ${formatInline(escapeHtml(techSpec))}</div>`);
+    }
+    const detailsHtml = detailsBody.length > 0
+        ? `<details class="chat-milestone-details"><summary>Critérios e detalhes</summary><div class="chat-milestone-details-body">${detailsBody.join("")}</div></details>`
+        : "";
+
+    return `<div class="chat-milestone-item">
+        <div class="chat-milestone-top">
+            <span class="chat-milestone-idx">#${idx + 1}</span>
+            <span class="chat-milestone-title">${formatInline(escapeHtml(String(title)))}</span>
+        </div>
+        ${obj ? `<div class="chat-milestone-obj">${formatInline(escapeHtml(String(obj)))}</div>` : ""}
+        ${filesHtml}
+        ${cmdHtml}
+        ${detailsHtml}
+    </div>`;
+}
+
+function renderStructuredJsonCard(obj) {
+    if (!obj || typeof obj !== "object") return "";
+
+    if (Array.isArray(obj)) {
+        const lineCount = JSON.stringify(obj, null, 2).split("\n").length;
+        return renderRawJsonDetails(obj, lineCount <= 18);
+    }
+
+    const hasPort = obj.targetPort && Number(obj.targetPort) > 0;
+    const portPill = hasPort ? `<span class="spec-port-badge">Porta :${escapeHtml(String(obj.targetPort))}</span>` : "";
+
+    // A) Replan / Visual Architect / Course Correction
+    if (obj.replanReason || Array.isArray(obj.newMilestones) || Array.isArray(obj.remainingMilestones)
+            || obj.updatedMilestone || obj.guidance) {
+        const heading = obj.guidance && !Array.isArray(obj.newMilestones)
+            ? "🧭 Correção de Rota"
+            : "🧭 Ajuste de Plano";
+        const milestones = Array.isArray(obj.newMilestones)
+            ? obj.newMilestones
+            : Array.isArray(obj.remainingMilestones)
+                ? obj.remainingMilestones
+                : obj.updatedMilestone && typeof obj.updatedMilestone === "object"
+                    ? [obj.updatedMilestone]
+                    : [];
+        const milestonesHtml = milestones.length > 0
+            ? `<div class="chat-milestone-list">${milestones.map((m, i) => renderMilestoneItemHtml(m, i)).join("")}</div>`
+            : "";
+        const reasonHtml = obj.replanReason
+            ? `<div class="chat-struct-reason">${formatInline(escapeHtml(String(obj.replanReason)))}</div>`
+            : "";
+        const guidanceHtml = obj.guidance
+            ? `<div class="chat-struct-callout"><strong>🎯 Orientação prioritária:</strong> ${formatInline(escapeHtml(String(obj.guidance)))}</div>`
+            : "";
+        const archUpdateHtml = obj.architectureUpdate
+            ? `<div class="chat-struct-callout arch"><strong>📐 Atualização arquitetural:</strong> ${formatInline(escapeHtml(String(obj.architectureUpdate)))}</div>`
+            : "";
+
+        return `<div class="chat-struct-card">
+            <div class="chat-struct-header">
+                <span class="chat-struct-title">${heading}</span>
+                ${milestones.length > 0 ? `<span class="plan-count">${milestones.length} marco${milestones.length === 1 ? "" : "s"}</span>` : ""}
+                ${portPill}
+            </div>
+            ${reasonHtml}
+            ${guidanceHtml}
+            ${archUpdateHtml}
+            ${milestonesHtml}
+            ${renderRawJsonDetails(obj, false)}
+        </div>`;
+    }
+
+    // B) Tech Lead / Architecture Plan
+    if (Array.isArray(obj.requirements) || Array.isArray(obj.milestones)) {
+        const reqs = Array.isArray(obj.requirements) ? obj.requirements : [];
+        const ms = Array.isArray(obj.milestones) ? obj.milestones : [];
+        let totalTasks = ms.length;
+        let itemsHtml = "";
+
+        if (reqs.length > 0) {
+            totalTasks = reqs.reduce((sum, r) => sum + (Array.isArray(r?.tasks) ? r.tasks.length : 0), 0);
+            itemsHtml = `<div class="chat-milestone-list">${reqs.map((r, i) => {
+                const tasks = Array.isArray(r?.tasks) ? r.tasks : [];
+                const tasksHtml = tasks.length > 0
+                    ? `<div class="chat-req-tasks">${tasks.map(t => {
+                        const tf = Array.isArray(t?.targetFiles) ? t.targetFiles.filter(Boolean) : [];
+                        return `<div class="chat-req-task-line">• <code>${escapeHtml(String(t?.id || "T"))}</code> ${formatInline(escapeHtml(String(t?.title || "")))}${tf.length > 0 ? ` <span class="spec-file-chips" style="display:inline-flex;margin-left:4px;">${tf.map(f => `<span class="spec-file-chip">${escapeHtml(String(f))}</span>`).join("")}</span>` : ""}</div>`;
+                    }).join("")}</div>`
+                    : "";
+                return `<div class="chat-milestone-item">
+                    <div class="chat-milestone-top">
+                        <span class="chat-milestone-idx">${escapeHtml(String(r?.id || `REQ-${i + 1}`))}</span>
+                        <span class="chat-milestone-title">${formatInline(escapeHtml(String(r?.title || "")))}</span>
+                    </div>
+                    ${r?.description ? `<div class="chat-milestone-obj">${formatInline(escapeHtml(String(r.description)))}</div>` : ""}
+                    ${tasksHtml}
+                </div>`;
+            }).join("")}</div>`;
+        } else {
+            itemsHtml = `<div class="chat-milestone-list">${ms.map((m, i) => renderMilestoneItemHtml(m, i)).join("")}</div>`;
+        }
+
+        const summaryBadge = reqs.length > 0
+            ? `<span class="plan-count">${reqs.length} req · ${totalTasks} tarefa${totalTasks === 1 ? "" : "s"}</span>`
+            : `<span class="plan-count">${ms.length} marco${ms.length === 1 ? "" : "s"}</span>`;
+
+        return `<div class="chat-struct-card">
+            <div class="chat-struct-header">
+                <span class="chat-struct-title">📋 Plano de Ação Estruturado</span>
+                ${summaryBadge}
+                ${portPill}
+                <button type="button" class="btn btn-secondary btn-sm chat-open-spec-btn">📐 Abrir Especificação</button>
+            </div>
+            ${itemsHtml}
+            ${renderRawJsonDetails(obj, false)}
+        </div>`;
+    }
+
+    // C) Intent Router
+    if (typeof obj.intent === "string" && obj.intent.trim()) {
+        const intentLabels = {
+            QUESTION: "Dúvida direta",
+            CORRECTION: "Correção de rota",
+            QUICK_TASK: "Tarefa rápida",
+            NEW_PROJECT: "Projeto Novo",
+            FEATURE_OR_BUGFIX: "Feature / Correção",
+            PROJECT_OR_FEATURE: "Projeto / Feature"
+        };
+        const rawIntent = obj.intent.trim().toUpperCase();
+        const label = intentLabels[rawIntent] || rawIntent;
+        const queries = Array.isArray(obj.missingSkillQueries) ? obj.missingSkillQueries.filter(Boolean) : [];
+        const queriesHtml = queries.length > 0
+            ? `<div class="spec-file-chips"><span class="field-hint">Skills a buscar:</span>${queries.map(q => `<span class="spec-file-chip">${escapeHtml(String(q))}</span>`).join("")}</div>`
+            : "";
+        const answerHtml = obj.directAnswer && String(obj.directAnswer).trim()
+            ? `<div class="chat-struct-answer md-body">${renderMarkdown(String(obj.directAnswer))}</div>`
+            : "";
+
+        return `<div class="chat-struct-card chat-struct-compact">
+            <div class="chat-struct-header">
+                <span class="chat-struct-title">🧭 Triagem</span>
+                <span class="plan-count">${escapeHtml(label)}</span>
+            </div>
+            ${obj.reason ? `<div class="chat-struct-reason">${formatInline(escapeHtml(String(obj.reason)))}</div>` : ""}
+            ${queriesHtml}
+            ${answerHtml}
+            ${renderRawJsonDetails(obj, false)}
+        </div>`;
+    }
+
+    // D) Clarification JSON
+    if (obj.question && (Array.isArray(obj.options) || obj.needsClarification !== undefined)) {
+        const opts = Array.isArray(obj.options) ? obj.options : [];
+        const optsHtml = opts.length > 0
+            ? `<ul class="chat-clarify-opts">${opts.map(o => `<li>${formatInline(escapeHtml(String(o?.label || o || "")))}${o?.recommended ? ` <span class="interaction-rec-badge">Recomendada</span>` : ""}</li>`).join("")}</ul>`
+            : "";
+        return `<div class="chat-struct-card chat-struct-compact">
+            <div class="chat-struct-header">
+                <span class="chat-struct-title">💬 Esclarecimento</span>
+                ${obj.title ? `<span class="plan-count">${escapeHtml(String(obj.title))}</span>` : ""}
+            </div>
+            <div class="chat-struct-reason">${formatInline(escapeHtml(String(obj.question)))}</div>
+            ${optsHtml}
+            ${renderRawJsonDetails(obj, false)}
+        </div>`;
+    }
+
+    // E) Generic JSON fallback — clean code block instead of double-spaced Markdown lines
+    const lineCount = JSON.stringify(obj, null, 2).split("\n").length;
+    return renderRawJsonDetails(obj, lineCount <= 18);
+}
+
+function renderAssistantContent(text) {
+    if (!text) return "";
+
+    const extracted = extractStructuredJsonPayload(text);
+    if (extracted) {
+        const parts = [];
+        if (extracted.before) {
+            parts.push(renderMarkdown(extracted.before));
+        }
+        parts.push(renderStructuredJsonCard(extracted.parsed));
+        if (extracted.after) {
+            parts.push(renderMarkdown(extracted.after));
+        }
+        return parts.join("");
+    }
+
+    let cleaned = String(text).replace(/(^|\n)\s*===WIREFRAME===\s*(?=\n|$)/gi, "$1\n## 🎨 Wireframe & Direção Visual\n");
+    let verdictBadge = "";
+    const verdictMatch = cleaned.match(/^\s*VERDICT:\s*(APPROVED|CHANGES_REQUESTED|REJECTED|PASS|FAIL)\b[^\n]*/i);
+    if (verdictMatch) {
+        const v = verdictMatch[1].toUpperCase();
+        const isOk = v === "APPROVED" || v === "PASS";
+        const label = isOk ? "✅ APROVADO" : "⚠️ AJUSTES SOLICITADOS";
+        verdictBadge = `<div class="chat-verdict-row"><span class="chat-verdict-pill ${isOk ? "ok" : "warn"}">${label}</span></div>`;
+        cleaned = cleaned.slice(verdictMatch[0].length).trim();
+    }
+    return verdictBadge + (cleaned ? renderMarkdown(cleaned) : "");
+}
+
+function enhanceRenderedContent(container) {
+    wireCopyButtons(container);
+    container.querySelectorAll(".chat-open-spec-btn").forEach((btn) => {
+        btn.addEventListener("click", () => openSpecDocsModal());
+    });
 }
 
 function wireCopyButtons(container) {

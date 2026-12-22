@@ -40,8 +40,22 @@ public class UserInteractionService {
             String recommendationReason,
             List<String> images,
             String defaultOptionId,
-            int timeoutSeconds
+            int timeoutSeconds,
+            Map<String, Object> metadata
     ) {
+        public InteractionRequest(
+                String stage,
+                String title,
+                String context,
+                String question,
+                List<InteractionOption> options,
+                String recommendationReason,
+                List<String> images,
+                String defaultOptionId,
+                int timeoutSeconds
+        ) {
+            this(stage, title, context, question, options, recommendationReason, images, defaultOptionId, timeoutSeconds, Map.of());
+        }
     }
 
     public record InteractionResponse(
@@ -187,6 +201,9 @@ public class UserInteractionService {
         eventData.put("recommendationReason", request.recommendationReason() == null ? "" : request.recommendationReason());
         if (request.images() != null && !request.images().isEmpty()) {
             eventData.put("images", List.copyOf(request.images()));
+        }
+        if (request.metadata() != null && !request.metadata().isEmpty()) {
+            eventData.put("metadata", new LinkedHashMap<>(request.metadata()));
         }
         eventData.put("defaultOptionId", defaultOpt.id());
         eventData.put("timeoutSeconds", timeoutSeconds);

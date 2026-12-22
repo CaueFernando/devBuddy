@@ -4,6 +4,7 @@ import com.devbuddy.config.DevBuddyProperties;
 import com.devbuddy.llm.FallbackToolCallParser;
 import com.devbuddy.llm.dto.ChatMessage;
 import com.devbuddy.persistence.SessionPersistenceService;
+import com.devbuddy.skills.SkillRegistryService;
 import com.devbuddy.skills.SkillService;
 import com.devbuddy.workspace.BackgroundProcessManager;
 import com.devbuddy.workspace.GitCheckpointService;
@@ -60,6 +61,7 @@ public class GoalOrchestrator {
     private final BackgroundProcessManager backgroundProcessManager;
     private final UserInteractionService userInteractionService;
     private final WorkspaceContextService workspaceContextService;
+    private final SkillRegistryService skillRegistryService;
 
     public GoalOrchestrator(
             AgentOrchestrator orchestrator,
@@ -126,7 +128,6 @@ public class GoalOrchestrator {
         );
     }
 
-    @Autowired
     public GoalOrchestrator(
             AgentOrchestrator orchestrator,
             SystemPromptBuilder systemPromptBuilder,
@@ -141,6 +142,31 @@ public class GoalOrchestrator {
             BackgroundProcessManager backgroundProcessManager,
             UserInteractionService userInteractionService,
             WorkspaceContextService workspaceContextService
+    ) {
+        this(
+                orchestrator, systemPromptBuilder, skillService, gitCheckpointService,
+                persistenceService, eventBusService, approvalService, fallbackParser,
+                objectMapper, properties, backgroundProcessManager, userInteractionService,
+                workspaceContextService, new SkillRegistryService()
+        );
+    }
+
+    @Autowired
+    public GoalOrchestrator(
+            AgentOrchestrator orchestrator,
+            SystemPromptBuilder systemPromptBuilder,
+            SkillService skillService,
+            GitCheckpointService gitCheckpointService,
+            SessionPersistenceService persistenceService,
+            EventBusService eventBusService,
+            ApprovalService approvalService,
+            FallbackToolCallParser fallbackParser,
+            ObjectMapper objectMapper,
+            DevBuddyProperties properties,
+            BackgroundProcessManager backgroundProcessManager,
+            UserInteractionService userInteractionService,
+            WorkspaceContextService workspaceContextService,
+            SkillRegistryService skillRegistryService
     ) {
         this.orchestrator = orchestrator;
         this.systemPromptBuilder = systemPromptBuilder;
@@ -161,6 +187,9 @@ public class GoalOrchestrator {
         this.workspaceContextService = workspaceContextService != null
                 ? workspaceContextService
                 : new WorkspaceContextService(gitCheckpointService, objectMapper);
+        this.skillRegistryService = skillRegistryService != null
+                ? skillRegistryService
+                : new SkillRegistryService();
     }
 
     public void runGoal(AgentSession session, String userPrompt) {
@@ -255,6 +284,15 @@ public class GoalOrchestrator {
                     cancel.throwIfCancelled();
                     executeGoalInternal(session, existingGoal, safeImages, correctionGuidance, cancel);
                     return;
+                }
+
+                if (properties.getGoal().isEnableAutoSkillDiscovery()
+                        && session.isWebAccessEnabled()
+                        && !"QUICK_TASK".equalsIgnoreCase(routeIntent)
+                        && !decision.missingSkillQueries().isEmpty()
+                        && skillRegistryService.isNpxAvailable()) {
+                    runSkillDiscoveryStep(session, decision.missingSkillQueries(), cancel);
+                    cancel.throwIfCancelled();
                 }
             }
 
@@ -2265,7 +2303,12 @@ public class GoalOrchestrator {
 
     /* ---------- Spec-Driven 2-Brain Helpers (Router, Correction, Artifacts, Plan Gate, Req QA) ---------- */
 
-    private record IntentDecision(String intent, String reason, String directAnswer) {
+    private record IntentDecision(
+            String intent,
+            String reason,
+            String directAnswer,
+            List<String> missingSkillQueries
+    ) {
     }
 
     private record ParsedArchitecturePlan(
@@ -2306,10 +2349,11 @@ public class GoalOrchestrator {
             routerPromptBuilder.append("Mensagem do usuário:\n").append(userPrompt);
         }
         String routerPrompt = routerPromptBuilder.toString();
+        String installedIdsLine = skillService.buildCompactInstalledIdsLine();
         AgentOrchestrator.WorkerOutcome routerOutcome = orchestrator.runIsolatedWorker(
                 session,
                 "router",
-                systemPromptBuilder.buildIntentRouterPrompt(workspaceRoot.toString(), hasActiveGoal, activeSummary),
+                systemPromptBuilder.buildIntentRouterPrompt(workspaceRoot.toString(), hasActiveGoal, activeSummary, installedIdsLine),
                 routerPrompt,
                 true,
                 5,
@@ -2331,7 +2375,8 @@ public class GoalOrchestrator {
                         String normalized = normalizeIntent(rawIntent, hasActiveGoal);
                         String reason = root.path("reason").asString("").trim();
                         String directAnswer = root.path("directAnswer").asString("").trim();
-                        return new IntentDecision(normalized, reason, directAnswer);
+                        List<String> missingQueries = parseMissingSkillQueries(root.path("missingSkillQueries"));
+                        return new IntentDecision(normalized, reason, directAnswer, missingQueries);
                     }
                 } catch (Exception ignored) {
                     // Try sanitized JSON or fallback below.
@@ -2339,7 +2384,181 @@ public class GoalOrchestrator {
             }
         }
         String fallbackIntent = hasActiveGoal ? "CORRECTION" : "PROJECT_OR_FEATURE";
-        return new IntentDecision(fallbackIntent, "Classificação padrão (saída do roteador não era JSON válido).", "");
+        return new IntentDecision(fallbackIntent, "Classificação padrão (saída do roteador não era JSON válido).", "", List.of());
+    }
+
+    private List<String> parseMissingSkillQueries(JsonNode node) {
+        if (node == null || !node.isArray() || node.isEmpty()) {
+            return List.of();
+        }
+        List<String> queries = new ArrayList<>();
+        for (JsonNode item : node) {
+            String q = item.asString("").trim();
+            if (!q.isEmpty() && !queries.contains(q)) {
+                queries.add(q);
+                if (queries.size() >= 3) {
+                    break;
+                }
+            }
+        }
+        return List.copyOf(queries);
+    }
+
+    private void runSkillDiscoveryStep(
+            AgentSession session,
+            List<String> queries,
+            CancellationToken cancel
+    ) {
+        String joinedQueries = String.join(", ", queries);
+        eventBusService.emit(session.getId(), "router", "operation_status", Map.of(
+                "category", "WEB",
+                "categoryLabel", "Skills",
+                "icon", "🧩",
+                "detail", "Buscando skills em skills.sh para: " + joinedQueries
+        ));
+
+        List<SkillRegistryService.SkillCandidate> candidates = skillRegistryService.searchSkills(
+                queries,
+                skillService.listInstalledSkillIdsLower(),
+                6
+        );
+        cancel.throwIfCancelled();
+        if (candidates.isEmpty()) {
+            return;
+        }
+
+        List<Map<String, Object>> wireCandidates = new ArrayList<>(candidates.size());
+        Map<String, SkillRegistryService.SkillCandidate> bySource = new LinkedHashMap<>();
+        List<String> defaultRecommended = new ArrayList<>();
+        for (int i = 0; i < candidates.size(); i++) {
+            SkillRegistryService.SkillCandidate c = candidates.get(i);
+            boolean rec = i < 2;
+            bySource.put(c.source(), c);
+            if (rec) {
+                defaultRecommended.add(c.source());
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("source", c.source());
+            m.put("repo", c.repo());
+            m.put("skillName", c.skillName());
+            m.put("installsLabel", c.installsLabel());
+            m.put("url", c.url());
+            m.put("recommended", rec);
+            wireCandidates.add(m);
+        }
+
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("queries", List.copyOf(queries));
+        metadata.put("candidates", wireCandidates);
+
+        UserInteractionService.InteractionRequest request = new UserInteractionService.InteractionRequest(
+                "skill_discovery",
+                "Novas skills encontradas no skills.sh",
+                "Consultas: " + joinedQueries,
+                "Deseja incluir alguma dessas skills no catálogo do DevBuddy antes de iniciar o plano de ação?",
+                List.of(
+                        new UserInteractionService.InteractionOption(
+                                "install",
+                                "Instalar selecionadas e continuar",
+                                "Baixa via npx skills add -g em ~/.agents/skills",
+                                true
+                        ),
+                        new UserInteractionService.InteractionOption(
+                                "skip",
+                                "Pular e continuar",
+                                "Segue apenas com as skills atuais",
+                                false
+                        )
+                ),
+                "As skills pré-marcadas são as mais instaladas para as tecnologias detectadas.",
+                List.of(),
+                "install",
+                properties.getGoal().getUserInteractionTimeoutSeconds(),
+                metadata
+        );
+
+        UserInteractionService.InteractionResponse answer = awaitInteraction(session, "router", request, cancel);
+        cancel.throwIfCancelled();
+        if (answer.cancelled()) {
+            throw new CancellationToken.CancellationException("Execução cancelada pelo usuário.");
+        }
+        if ("skip".equalsIgnoreCase(answer.selectedOptionId())) {
+            return;
+        }
+
+        List<String> selectedSources = parseSelectedSkillSources(answer.customText(), bySource, defaultRecommended);
+        if (selectedSources.isEmpty()) {
+            return;
+        }
+
+        eventBusService.emit(session.getId(), "router", "operation_status", Map.of(
+                "category", "WEB",
+                "categoryLabel", "Skills",
+                "icon", "🧩",
+                "detail", "Instalando " + selectedSources.size() + " skill(s) de skills.sh..."
+        ));
+
+        List<SkillRegistryService.InstallOutcome> outcomes = skillRegistryService.installSkills(selectedSources);
+        cancel.throwIfCancelled();
+
+        List<String> installed = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
+        for (SkillRegistryService.InstallOutcome outcome : outcomes) {
+            if (outcome.success()) {
+                installed.add(outcome.skillName());
+            } else {
+                failed.add(outcome.skillName() + " (" + outcome.message() + ")");
+            }
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("installed", installed);
+        payload.put("failed", failed);
+        payload.put("totalSkills", skillService.listSkills().size());
+        eventBusService.emit(session.getId(), "router", "skills_updated", payload);
+    }
+
+    private List<String> parseSelectedSkillSources(
+            String customText,
+            Map<String, SkillRegistryService.SkillCandidate> allowedBySource,
+            List<String> defaultRecommended
+    ) {
+        String trimmed = customText == null ? "" : customText.trim();
+        if (trimmed.isEmpty()) {
+            return List.copyOf(defaultRecommended);
+        }
+
+        List<String> raw = new ArrayList<>();
+        if (trimmed.startsWith("[")) {
+            try {
+                JsonNode arr = objectMapper.readTree(trimmed);
+                if (arr != null && arr.isArray()) {
+                    for (JsonNode item : arr) {
+                        String val = item.asString("").trim();
+                        if (!val.isEmpty()) {
+                            raw.add(val);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("Failed parsing selected skills JSON '{}': {}", trimmed, e.getMessage());
+            }
+        } else {
+            for (String part : trimmed.split(",")) {
+                String val = part.trim();
+                if (!val.isEmpty()) {
+                    raw.add(val);
+                }
+            }
+        }
+
+        List<String> filtered = new ArrayList<>();
+        for (String src : raw) {
+            if (allowedBySource.containsKey(src) && !filtered.contains(src)) {
+                filtered.add(src);
+            }
+        }
+        return List.copyOf(filtered);
     }
 
     private String normalizeIntent(String rawIntent, boolean hasActiveGoal) {

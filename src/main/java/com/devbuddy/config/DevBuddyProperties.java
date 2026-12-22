@@ -77,6 +77,7 @@ public class DevBuddyProperties {
         private int defaultTaskMaxIterations = 0;
         private boolean enableMultiStageSpec = false;
         private boolean enableGlobalFinalReview = false;
+        private boolean enableAutoSkillDiscovery = false;
     }
 
     /**

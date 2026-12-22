@@ -10,6 +10,7 @@ import com.devbuddy.llm.dto.ModelInfo;
 import com.devbuddy.llm.dto.TokenUsage;
 import com.devbuddy.llm.dto.ToolCall;
 import com.devbuddy.persistence.SessionPersistenceService;
+import com.devbuddy.skills.SkillRegistryService;
 import com.devbuddy.skills.SkillService;
 import com.devbuddy.tool.ToolRegistry;
 import com.devbuddy.tool.impl.EditFileTool;
@@ -2759,6 +2760,168 @@ class GoalOrchestratorTest {
                 .contains("<!-- DEVBUDDY:AUTO-START -->")
                 .contains("**Porta alvo:** 8081")
                 .contains("REQ-01: Corrigir joystick");
+    }
+
+    @Test
+    void autoSkillDiscoveryPromptsUserInstallsSelectedAndEmitsSkillsUpdated(@TempDir Path tempDir) throws Exception {
+        Path workspace = tempDir.resolve("proj-3d");
+        Path sessionsDir = tempDir.resolve("sessions");
+        Path skillsDir = tempDir.resolve("skills");
+        Files.createDirectories(workspace);
+        Files.createDirectories(skillsDir);
+
+        DevBuddyProperties props = new DevBuddyProperties();
+        props.getStorage().setSessionsDir(sessionsDir.toString());
+        props.getStorage().setSkillsDir(skillsDir.toString());
+        props.getGoal().setEnableIntentRouting(true);
+        props.getGoal().setEnableAutoSkillDiscovery(true);
+        props.getGoal().setUserInteractionTimeoutSeconds(10);
+        props.getGoal().setEnableMultiStageSpec(true);
+        props.getGoal().setEnablePrePlanClarification(false);
+        props.getGoal().setEnableSpecApprovalGate(false);
+        props.getGoal().setEnableGlobalFinalReview(false);
+        props.getGoal().setAutoGitCheckpoints(false);
+        props.getGoal().setMaxReviewRounds(0);
+        props.getGoal().setReviewOnlyAtEnd(true);
+        props.getGoal().setAutoApproveInGoalMode(true);
+
+        String routerJson = """
+                {
+                  "intent": "NEW_PROJECT",
+                  "reason": "Novo visualizador 3D com Three.js",
+                  "directAnswer": "",
+                  "missingSkillQueries": ["threejs"]
+                }
+                """;
+        String productDoc = "# Visão de Produto\n\nVisualizador 3D interativo.";
+        String archDoc = "# Arquitetura\n\nCena Three.js simples na porta 8081.";
+        String techLeadJson = """
+                {
+                  "targetPort": 8081,
+                  "uiSpec": "",
+                  "architectureContract": "index.html",
+                  "requirements": [
+                    {
+                      "id": "REQ-01",
+                      "title": "Renderizar cena 3D",
+                      "description": "Criar cubo girando",
+                      "acceptanceCriteria": "Cena ativa",
+                      "tasks": [
+                        {
+                          "id": "T-01.1",
+                          "title": "Criar cena",
+                          "objective": "Criar index.html",
+                          "technicalSpec": "Usar Three.js",
+                          "targetFiles": ["index.html"],
+                          "acceptanceCriteria": "Funciona",
+                          "verificationCommand": "echo ok"
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """;
+
+        StubLlmClient stubLlm = new StubLlmClient(List.of(
+                textResponse(routerJson),     // 0: router
+                textResponse(productDoc),     // 1: product-owner
+                textResponse(archDoc),        // 2: architect-design
+                textResponse(techLeadJson),   // 3: tech-lead-planner
+                textResponse("Cena OK.")      // 4: worker T-01.1
+        ));
+
+        EventBusService eventBus = new EventBusService();
+        ApprovalService approvalService = new ApprovalService(eventBus);
+        UserInteractionService interactionService = new UserInteractionService(eventBus);
+        TokenEstimator estimator = new TokenEstimator();
+        ContextCompactor compactor = new ContextCompactor(stubLlm, estimator, eventBus, props);
+        SystemPromptBuilder promptBuilder = new SystemPromptBuilder();
+        SkillService skillService = new SkillService(props);
+        SessionPersistenceService persistence = new SessionPersistenceService(props, objectMapper);
+        FallbackToolCallParser parser = new FallbackToolCallParser(objectMapper);
+        ToolRegistry registry = new ToolRegistry(List.of(new RunCommandTool(props)));
+        AgentOrchestrator agentOrchestrator = new AgentOrchestrator(
+                stubLlm, registry, eventBus, approvalService, compactor, estimator,
+                promptBuilder, new OperationClassifier(objectMapper), skillService, objectMapper, props
+        );
+
+        List<String> installedSourcesCaptured = new java.util.ArrayList<>();
+        SkillRegistryService stubRegistry = new SkillRegistryService() {
+            @Override
+            public boolean isNpxAvailable() {
+                return true;
+            }
+
+            @Override
+            public List<SkillCandidate> searchSkills(List<String> queries, Set<String> installedSkillIdsLower, int maxTotal) {
+                return List.of(
+                        new SkillCandidate("acme/skills@threejs-pro", "acme/skills", "threejs-pro", "120K installs", "https://skills.sh/acme/skills/threejs-pro"),
+                        new SkillCandidate("other/pack@webgl-extra", "other/pack", "webgl-extra", "22K installs", "https://skills.sh/other/pack/webgl-extra")
+                );
+            }
+
+            @Override
+            public List<InstallOutcome> installSkills(List<String> sources) {
+                installedSourcesCaptured.addAll(sources);
+                // Simulate newly installed SKILL.md landing in skillsDir.
+                try {
+                    Path installedDir = skillsDir.resolve("threejs-pro");
+                    Files.createDirectories(installedDir);
+                    Files.writeString(installedDir.resolve("SKILL.md"), "---\nname: threejs-pro\ndescription: Three.js best practices\n---\n# Three.js Pro\n", StandardCharsets.UTF_8);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                return sources.stream()
+                        .map(s -> new InstallOutcome(s, "threejs-pro", true, "ok"))
+                        .toList();
+            }
+        };
+
+        GoalOrchestrator goalOrchestrator = new GoalOrchestrator(
+                agentOrchestrator, promptBuilder, skillService, new GitCheckpointService(),
+                persistence, eventBus, approvalService, parser, objectMapper, props,
+                new com.devbuddy.workspace.BackgroundProcessManager(),
+                interactionService,
+                new com.devbuddy.workspace.WorkspaceContextService(new GitCheckpointService(), objectMapper),
+                stubRegistry
+        );
+
+        AgentSession session = new AgentSession("skill-disc-1", "Skill Discovery", workspace.toString());
+        session.setPlannerModel("local-test-model");
+        session.setModel("local-test-model");
+        session.setMode(AgentMode.AUTONOMOUS_GOAL);
+        session.setWebAccessEnabled(true);
+
+        Thread runThread = Thread.ofVirtual().start(() -> goalOrchestrator.runGoal(session, "crie um app 3D com threejs"));
+
+        String interactionId = awaitLatestInteractionId(eventBus, session.getId(), "");
+        AgentEvent interactionEv = eventBus.getHistory(session.getId()).stream()
+                .filter(e -> "interaction_required".equals(e.getType()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(interactionEv.getData().get("stage")).isEqualTo("skill_discovery");
+        assertThat(interactionEv.getData().get("metadata")).isNotNull();
+
+        boolean resolved = interactionService.resolve(
+                session.getId(),
+                interactionId,
+                "install",
+                "[\"acme/skills@threejs-pro\"]"
+        );
+        assertThat(resolved).isTrue();
+        runThread.join(10_000);
+
+        assertThat(runThread.isAlive()).isFalse();
+        assertThat(installedSourcesCaptured).containsExactly("acme/skills@threejs-pro");
+        assertThat(session.getGoalState().isCompleted()).isTrue();
+        assertThat(eventBus.getHistory(session.getId()))
+                .anySatisfy(e -> {
+                    assertThat(e.getType()).isEqualTo("skills_updated");
+                    assertThat(String.valueOf(e.getData().get("installed"))).contains("threejs-pro");
+                });
+        // Newly installed skill should be visible to Product Owner / Architect prompts.
+        String poSystemPrompt = stubLlm.capturedRequests.get(1).getMessages().get(0).getContent();
+        assertThat(poSystemPrompt).contains("threejs-pro");
     }
 
     private String awaitLatestInteractionId(EventBusService eventBus, String sessionId, String excludeId) throws InterruptedException {

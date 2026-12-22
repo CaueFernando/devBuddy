@@ -10,14 +10,20 @@ Unlike PS2, **PSP is fully viable both in WebAssembly (Spring Boot + browser) an
 ## 1. Path A — Web / Spring Boot Emulator (`EmulatorJS` + `PPSSPP WASM`)
 - **Supported formats:** `.iso`, `.cso`, `.pbp` (plus `.chd` on supported builds).
 - **Stage aspect ratio:** PSP native screen is `480x272` (**widescreen `16:9`**) — use `aspect-ratio: 16/9`, NOT `4:3`!
+- **URL with extension & graceful reload:**
+  - Always set **`window.EJS_gameName`** AND make **`window.EJS_gameUrl`** end with the real extension (e.g., `/api/games/{id}/rom/game.iso` or `/api/games/{id}/rom/{fileName}`) — PPSSPP libretro uses the extension to identify `.iso`/`.cso`/`.pbp`.
+  - Isolate `loader.js` inside a dedicated **`<iframe>`** so switching/stopping games resets EmulatorJS cleanly.
+  - **Never hijack `ArrowUp/Down/Left/Right`** for tab/TV navigation while the Player screen is active (or when focus is in an input/textarea).
+  - Keep `PARAM.SFO` extraction **graceful**: if a homebrew or unusual dump lacks valid metadata, fall back to filename metadata instead of deleting the uploaded ROM.
 - **Player container:** MUST be a `<div>` with explicit dimensions (never point `window.EJS_player` at a `<canvas>`).
 ```js
-function mountPspEmulator(gameUrl) {
+function mountPspEmulator(gameUrl, fileName) {
   const stage = document.getElementById('game-stage');
   stage.innerHTML = '<div id="game"></div>';
   window.EJS_player = '#game';
   window.EJS_core = 'psp';
-  window.EJS_gameUrl = gameUrl;
+  window.EJS_gameUrl = gameUrl;     // ex.: /api/games/1/rom/game.iso
+  window.EJS_gameName = fileName;   // ex.: game.iso
   window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
   window.EJS_startOnLoaded = true;
   // Enable WASM threads ONLY when crossOriginIsolated is true:
@@ -56,15 +62,58 @@ public class CrossOriginIsolationFilter implements Filter {
 ### PSP Control Deck Layout
 PSP hardware has: **Analog Nub**, **D-Pad**, **Cross (`✕`), Circle (`○`), Square (`□`), Triangle (`△`)**, **L / R** shoulders, **Start**, **Select** (no L2/R2 and no right analog stick). Reflect this cleanly in the UI control deck / legend.
 
-## 2. Fast Metadata & Cover Extraction (`PARAM.SFO` & `ICON0.PNG`)
-Inside a PSP disc image (ISO9660), you can extract the game's real title, ID, and cover icon in milliseconds without reading the entire disc:
-- `PSP_GAME/PARAM.SFO`: binary key-value table (magic `\x00PSF`):
-  - `TITLE`: official game name
-  - `DISC_ID`: serial (e.g., `ULUS10041`, `ULES00151`, `NPJH50443`)
-  - `CATEGORY`: `UG` (UMD Game), `MG` (Memory Stick), etc.
-  - `PSP_SYSTEM_VER`: minimum firmware version
-- `PSP_GAME/ICON0.PNG`: official `144×80` PNG thumbnail ready to display in the library card!
-- **For `.cso` (compressed ISO):** magic is `"CISO"` (4 bytes), header stores uncompressed size (uint64 LE at `+8`), block size (uint32 LE at `+16`, usually `2048`), and an array of uint32 block offsets (top bit `0x80000000` indicates an uncompressed block; otherwise raw `zlib` deflate — `Inflater(true)` in Java). Decompress only the sectors needed for PVD/`PARAM.SFO`/`ICON0.PNG`.
+## 2. Fast Metadata & Cover Extraction (`ISO9660`, `PARAM.SFO`, `ICON0.PNG`, `.cso`)
+Inside a PSP disc image (ISO9660), extract the game's real title, ID, and cover icon in milliseconds without reading the entire disc. **Do NOT invent simplified binary formats — use these exact layouts:**
+
+### ISO9660 Directory Traversal Pitfall (CRITICAL)
+- Always return **both `(lba, dataLen)`** from `findFile` — real `PSP_GAME/ICON0.PNG` files are typically **12 KB–40 KB** (never hardcode an `8192`-byte read cap).
+- **Zero-padding at end of sector (`recLen == 0`):** real ISO9660 directories pad the remainder of each 2048-byte sector with `0x00`. When `recLen == 0`, you **MUST advance `scanned` to the next sector boundary** — calling `break` without advancing `scanned` causes an **infinite loop** on 100% of real PSP ISOs:
+  ```java
+  if (recLen == 0) {
+      scanned = ((scanned / SECTOR_SIZE) + 1) * SECTOR_SIZE;
+      break;
+  }
+  ```
+
+### Real PSP `PARAM.SFO` Binary Layout (20-byte header + 16-byte index table)
+Magic is `\x00PSF`, **bytes `4..7` are `version` (NOT `numEntries`!)**:
+| Offset | Size | Field |
+|---|---|---|
+| `0` | 4 | Magic: `0x00 'P' 'S' 'F'` |
+| `4` | 4 | `version` (`uint32 LE`, typically `0x00000101`) |
+| `8` | 4 | `keyTableStart` (`uint32 LE`) |
+| `12` | 4 | `dataTableStart` (`uint32 LE`) |
+| `16` | 4 | `tablesEntries` (`uint32 LE`, actual entry count) |
+
+Followed by `tablesEntries` index entries starting at offset **`20`**, each **16 bytes**:
+- `+0` (`uint16 LE`): `keyOffset` (relative to `keyTableStart`, NUL-terminated ASCII key)
+- `+2` (`uint16 LE`): `dataFmt` (`0x0004` = UTF-8 without NUL, `0x0204` = UTF-8 NUL-terminated, `0x0404` = `uint32 LE`)
+- `+4` (`uint32 LE`): `dataLen` (actual value byte length)
+- `+8` (`uint32 LE`): `dataMaxLen` (allocated slot size)
+- `+12` (`uint32 LE`): `dataOffset` (relative to `dataTableStart`)
+
+Common keys: `TITLE`, `DISC_ID` (e.g., `ULUS10041`, `ULES00151`, `NPJH50443`), `CATEGORY` (`UG` = UMD Game), `PSP_SYSTEM_VER`. Strip trailing `\0` bytes for `0x0204` strings.
+
+- `PSP_GAME/ICON0.PNG`: official `144×80` PNG thumbnail — read using its real `dataLen` from the ISO9660 directory entry.
+
+### Real `.cso` (`CISO`) Binary Layout (24-byte header + `blockCount + 1` offsets)
+| Offset | Size | Field |
+|---|---|---|
+| `0` | 4 | Magic: `"CISO"` |
+| `4` | 4 | `headerSize` (`uint32 LE`, usually `0x18` = 24) |
+| `8` | 8 | `totalBytes` (`uint64 LE`, uncompressed ISO size) |
+| `16` | 4 | `blockSize` (`uint32 LE`, usually `2048`) |
+| `20` | 1 | `version` (`uint8`, `1`) |
+| `21` | 1 | `align` (`uint8`, left-shift count, usually `0`) |
+| `22` | 2 | reserved |
+| `24` | `4 × (N + 1)` | `offsets[0..N]` (`uint32 LE`, where `N = totalBytes / blockSize`) |
+
+For block `i`:
+- `boolean plain = (offsets[i] & 0x80000000) != 0;`
+- `long pos = (offsets[i] & 0x7FFFFFFFL) << align;`
+- `long nextPos = (offsets[i + 1] & 0x7FFFFFFFL) << align;`
+- `int readLen = (int) (nextPos - pos);`
+- **There is NO length prefix before compressed bytes!** If `plain`, read `blockSize` raw bytes at `pos`; otherwise read `readLen` bytes at `pos` and inflate with raw `zlib` deflate (`new Inflater(true)` in Java).
 
 ## 3. Path B — Pure Java HLE Core (JPCSP-Style / Homebrew)
 If explicitly writing a PSP emulator from scratch in Java:

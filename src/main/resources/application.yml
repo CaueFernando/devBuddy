@@ -13,10 +13,10 @@ devbuddy:
     base-url: http://localhost:11434/v1
     planner-base-url: ""
     api-key: ollama
-    default-model: ""
-    planner-model: "qwen3.5:35b"
-    reviewer-model: "gemma4:26b"
-    worker-model: "qwen3-coder:30b"
+    default-model: "muse-glimmer-1.5:30b"
+    planner-model: "muse-glimmer-1.5:30b"
+    reviewer-model: "muse-glimmer-1.5:30b"
+    worker-model: "muse-glimmer-1.5:30b"
     temperature: 0.85
     reviewer-temperature: 0.2
     top-p: 0.95
@@ -49,11 +49,13 @@ devbuddy:
     default-task-max-iterations: 0
     enable-multi-stage-spec: true
     enable-global-final-review: true
+    enable-auto-skill-discovery: true
   storage:
     sessions-dir: data/sessions
     skills-dir: skills
     extra-skills-dirs:
-      - "C:/AI/SkillsPct/skills/skills"
+      - "${user.home}/.agents/skills"
+      - "${user.home}/.claude/skills"
     settings-file: data/settings.json
   workspace:
     default-path: ${user.dir}

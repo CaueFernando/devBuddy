@@ -157,7 +157,7 @@
                 <div id="timeline" class="timeline">
                     <div class="welcome-card">
                         <h2>Bem-vindo ao DevBuddy</h2>
-                        <p>Orquestrador agêntico local em Java 25 + Spring Boot conectado ao <strong>Ollama</strong> com <code>qwen3.5:35b</code>, <code>qwen3-coder:30b</code> e <code>gemma4:26b</code>.</p>
+                        <p>Orquestrador agêntico local em Java 25 + Spring Boot conectado ao <strong>Ollama</strong> com modelo único (padrão <code>muse-glimmer-1.5:30b</code>) para preservar o KV Cache na GPU.</p>
                         <ul>
                             <li>Confira se o <strong>Ollama</strong> está ativo (porta <code>11434</code>).</li>
                             <li>Crie um projeto novo com Git e GitHub automático, ou abra uma pasta existente.</li>
@@ -198,23 +198,8 @@
                         <div class="composer-toolbar-left">
                             <button id="attachImageBtn" type="button" class="composer-icon-btn" title="Anexar imagens (ou cole com Ctrl+V / arraste aqui)">＋</button>
 
-                            <label class="composer-select-pill" title="Modelo do Orquestrador (Arquiteto e Revisão Final Global)">
-                                <span class="pill-prefix">Orq</span>
-                                <select id="plannerModelSelect">
-                                    <option value="">(mesmo do Dev)</option>
-                                </select>
-                            </label>
-
-                            <label class="composer-select-pill" title="Modelo do Designer/UX (avaliação estética multimodal com screenshots no final; padrão gemma4:26b)">
-                                <span class="pill-prefix">Design</span>
-                                <select id="reviewerModelSelect">
-                                    <option value="">(mesmo do Orq)</option>
-                                    <option value="__worker__">(mesmo do Dev)</option>
-                                </select>
-                            </label>
-
-                            <label class="composer-select-pill" title="Modelo do Dev / Worker (execução e tool calling)">
-                                <span class="pill-prefix">Dev</span>
+                            <label class="composer-select-pill" title="Modelo único usado em todos os ofícios (preserva KV cache e evita swap de VRAM)">
+                                <span class="pill-prefix">Modelo</span>
                                 <select id="modelSelect">
                                     <option value="">(automático)</option>
                                 </select>
@@ -557,6 +542,42 @@
         </div>
         <div class="modal-footer">
             <button id="closeSpecDocsFooterBtn" type="button" class="btn btn-secondary">Fechar</button>
+        </div>
+    </div>
+</div>
+
+<!-- Skill Discovery Approval Modal (skills.sh) -->
+<div id="skillDiscoveryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="skillDiscoveryModalTitle">
+    <div class="modal-dialog modal-dialog-md">
+        <div class="modal-header">
+            <div class="spec-modal-title-row">
+                <h3 id="skillDiscoveryModalTitle">🧩 Novas Skills Encontradas</h3>
+                <span id="skillDiscoveryTimerWrap" class="skill-discovery-timer-pill hidden">
+                    <span id="skillDiscoveryCountdown">--s</span>
+                    <button id="pauseSkillDiscoveryTimerBtn" type="button" class="btn btn-ghost btn-sm skill-discovery-pause-btn" title="Pausar contagem">⏸</button>
+                </span>
+            </div>
+            <button id="closeSkillDiscoveryModalBtn" type="button" class="btn btn-icon" title="Minimizar para a timeline">✕</button>
+        </div>
+        <div class="modal-body skill-discovery-body">
+            <p id="skillDiscoverySubtitle" class="modal-desc" style="margin: 0;">
+                O DevBuddy identificou skills na comunidade (<strong>skills.sh</strong>) que podem melhorar este projeto. Marque as que deseja instalar antes de iniciar o plano de ação.
+            </p>
+            <div class="skill-discovery-toolbar">
+                <span id="skillDiscoveryQueriesHint" class="field-hint"></span>
+                <div class="skill-discovery-bulk-btns">
+                    <button id="skillDiscoverySelectAllBtn" type="button" class="btn btn-ghost btn-sm">Marcar todas</button>
+                    <button id="skillDiscoveryClearAllBtn" type="button" class="btn btn-ghost btn-sm">Desmarcar todas</button>
+                </div>
+            </div>
+            <div id="skillDiscoveryList" class="skill-discovery-list"></div>
+            <p class="field-hint" style="margin: 0;">
+                As skills escolhidas são instaladas globalmente via <code>npx skills add -g</code> em <code>~/.agents/skills/</code> e recarregadas automaticamente.
+            </p>
+        </div>
+        <div class="modal-footer">
+            <button id="skipSkillDiscoveryBtn" type="button" class="btn btn-secondary">Pular e continuar</button>
+            <button id="confirmSkillDiscoveryBtn" type="button" class="btn btn-primary">Instalar selecionadas (0) e continuar</button>
         </div>
     </div>
 </div>

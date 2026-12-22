@@ -87,12 +87,24 @@ public class SystemPromptBuilder {
     }
 
     public String buildIntentRouterPrompt(String workspacePath, boolean hasActiveGoal, String activeGoalSummary) {
+        return buildIntentRouterPrompt(workspacePath, hasActiveGoal, activeGoalSummary, "");
+    }
+
+    public String buildIntentRouterPrompt(
+            String workspacePath,
+            boolean hasActiveGoal,
+            String activeGoalSummary,
+            String installedSkillIdsLine
+    ) {
         String goalContext = hasActiveGoal
                 ? """
                 ESTADO ATUAL: Existe uma meta/especificação EM ANDAMENTO ou PAUSADA nesta sessão:
                 %s
                 """.formatted(activeGoalSummary == null || activeGoalSummary.isBlank() ? "(sem resumo)" : activeGoalSummary)
                 : "ESTADO ATUAL: Não há nenhuma meta em andamento nesta sessão.";
+        String skillsLine = (installedSkillIdsLine == null || installedSkillIdsLine.isBlank())
+                ? ""
+                : "\nSKILLS JÁ INSTALADAS NO DEVBUDDY: " + installedSkillIdsLine.trim() + "\n";
 
         return """
                 Você é o ROTEADOR / TRIAGEM do DevBuddy operando no workspace: %s.
@@ -100,7 +112,7 @@ public class SystemPromptBuilder {
                 NÃO modifique arquivos e NÃO execute comandos.
 
                 %s
-
+                %s
                 REGRAS DE CLASSIFICAÇÃO:
                 1. `QUESTION` — o usuário está apenas fazendo uma pergunta conceitual, tirando dúvida sobre o código, pedindo explicação, opinião ou diagnóstico sem pedir edição de código. Responda diretamente e de forma útil no campo `directAnswer`.
                 2. `CORRECTION` — SOMENTE quando existe meta ativa/pausada (`hasActiveGoal=true`) E o usuário está corrigindo erro, porta, biblioteca, abordagem ou dando uma bronca/ajuste de rumo na execução atual (ex.: "parem de usar porta 8080", "o app roda na 8081", "não use stub, use EmulatorJS"). Deixe `directAnswer` vazio.
@@ -109,13 +121,18 @@ public class SystemPromptBuilder {
                 5. `NEW_PROJECT` — projeto novo do zero ou ideia aberta de produto (ex.: "crie um sistema de gerenciamento de academias", "quero um app de finanças"), que se beneficia de uma etapa prévia de PO/Idealização. Deixe `directAnswer` vazio.
                 Se o `CONTEXTO DO PROJETO (WORKSPACE)` indicar `PROJETO EXISTENTE`, pedidos curtos ou diretos do usuário (ex.: "corrige o joystick", "o áudio falhou") referem-se a ESSE projeto existente (classifique como `FEATURE_OR_BUGFIX` ou `QUICK_TASK`, nunca como `NEW_PROJECT`).
 
+                DESCOBERTA DE SKILLS (`missingSkillQueries`):
+                - Preencha com 1 a 2 termos curtos em inglês (ex.: "threejs", "flutter", "kubernetes", "stripe", "phaser") **SOMENTE** se `intent` for `NEW_PROJECT` ou `FEATURE_OR_BUGFIX` E o pedido exigir uma tecnologia/domínio específico que **NÃO** esteja coberto pelas `SKILLS JÁ INSTALADAS`.
+                - Caso contrário (dúvida, correção, tarefa rápida ou tecnologia já coberta), retorne `[]`.
+
                 RESPONDA APENAS com um objeto JSON válido (sem texto fora do JSON):
                 {
                   "intent": "QUESTION" | "CORRECTION" | "QUICK_TASK" | "FEATURE_OR_BUGFIX" | "NEW_PROJECT",
                   "reason": "Justificativa curta (1 frase)",
-                  "directAnswer": "Resposta completa em Markdown apenas se intent=QUESTION, senão string vazia"
+                  "directAnswer": "Resposta completa em Markdown apenas se intent=QUESTION, senão string vazia",
+                  "missingSkillQueries": []
                 }
-                """.formatted(workspacePath, goalContext);
+                """.formatted(workspacePath, goalContext, skillsLine);
     }
 
     public String buildCourseCorrectionPrompt(String workspacePath, String skillsBlock) {
