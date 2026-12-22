@@ -16,8 +16,7 @@ import java.nio.file.Path;
 import java.util.regex.Pattern;
 
 /**
- * Creates Antigravity-style projects (directory scaffolding + optional Git init + automatic
- * GitHub repository creation and initial push).
+ * Creates Antigravity-style local projects (directory scaffolding + {@code .gitignore} + {@code README.md} + Git init).
  */
 @Slf4j
 @Service
@@ -28,7 +27,6 @@ public class ProjectService {
 
     private final DevBuddySettingsService settingsService;
     private final GitCheckpointService gitCheckpointService;
-    private final GitHubService gitHubService;
 
     @Data
     @Builder
@@ -41,10 +39,6 @@ public class ProjectService {
         @Builder.Default
         private Boolean initGit = true;
         @Builder.Default
-        private Boolean createGithubRepo = false;
-        @Builder.Default
-        private Boolean privateRepo = true;
-        @Builder.Default
         private Boolean createSession = true;
         private String model;
         private String plannerModel;
@@ -52,14 +46,6 @@ public class ProjectService {
 
         public boolean shouldInitGit() {
             return initGit == null || initGit;
-        }
-
-        public boolean shouldCreateGithubRepo() {
-            return Boolean.TRUE.equals(createGithubRepo);
-        }
-
-        public boolean shouldBePrivateRepo() {
-            return privateRepo == null || privateRepo;
         }
 
         public boolean shouldCreateSession() {
@@ -71,11 +57,6 @@ public class ProjectService {
             String name,
             String workspacePath,
             boolean gitInitialized,
-            boolean githubCreated,
-            String githubRepoUrl,
-            String githubFullName,
-            boolean githubPrivate,
-            boolean pushed,
             String warning
     ) {
     }
@@ -118,16 +99,10 @@ public class ProjectService {
 
         settingsService.updateProjectsRoot(parentDir.toString());
 
-        boolean shouldInitGit = request.shouldInitGit() || request.shouldCreateGithubRepo();
         boolean gitInitialized = false;
-        boolean githubCreated = false;
-        String githubRepoUrl = null;
-        String githubFullName = null;
-        boolean githubPrivate = request.shouldBePrivateRepo();
-        boolean pushed = false;
         String warning = null;
 
-        if (shouldInitGit) {
+        if (request.shouldInitGit()) {
             if (!gitCheckpointService.isGitAvailable()) {
                 warning = "Git não encontrado neste sistema; pasta criada sem repositório Git.";
             } else {
@@ -139,54 +114,13 @@ public class ProjectService {
             }
         }
 
-        if (request.shouldCreateGithubRepo()) {
-            GitHubService.CreatedRepo repo = gitHubService.createRepository(
-                    name, request.getDescription(), request.shouldBePrivateRepo());
-            githubCreated = true;
-            githubRepoUrl = repo.htmlUrl();
-            githubFullName = repo.fullName();
-            githubPrivate = repo.isPrivate();
-
-            if (gitInitialized) {
-                String token = gitHubService.resolveActiveToken().orElse(null);
-                GitCheckpointService.GitPushResult pushResult =
-                        gitCheckpointService.configureRemoteAndPush(projectDir, repo.cloneUrl(), token);
-                pushed = pushResult.success();
-                if (!pushed) {
-                    warning = "Repositório criado no GitHub (" + repo.fullName()
-                            + "), mas o push inicial falhou: " + pushResult.message();
-                }
-            } else {
-                warning = "Repositório criado no GitHub (" + repo.fullName()
-                        + "), mas o Git local não pôde ser inicializado para fazer o push.";
-            }
-        }
-
-        log.info("Created DevBuddy project '{}' at {} (git={}, github={}, pushed={})",
-                name, projectDir, gitInitialized, githubCreated, pushed);
+        log.info("Created DevBuddy project '{}' at {} (git={})", name, projectDir, gitInitialized);
 
         return new CreateProjectResult(
                 name,
                 projectDir.toString(),
                 gitInitialized,
-                githubCreated,
-                githubRepoUrl,
-                githubFullName,
-                githubPrivate,
-                pushed,
                 warning
         );
-    }
-
-    public GitCheckpointService.GitPushResult pushWorkspace(String workspacePath) {
-        if (workspacePath == null || workspacePath.isBlank()) {
-            throw new IllegalArgumentException("Workspace não informado.");
-        }
-        Path root = Path.of(workspacePath.trim()).toAbsolutePath().normalize();
-        if (!Files.isDirectory(root)) {
-            throw new IllegalArgumentException("Pasta do workspace não encontrada: " + root);
-        }
-        String token = gitHubService.resolveActiveToken().orElse(null);
-        return gitCheckpointService.pushToOrigin(root, token);
     }
 }

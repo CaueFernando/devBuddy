@@ -19,7 +19,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
 /**
- * Persists local DevBuddy settings (default projects folder and optional GitHub credentials)
+ * Persists local DevBuddy settings (default projects folder and runtime preferences)
  * inside a gitignored JSON file ({@code data/settings.json} by default).
  */
 @Slf4j
@@ -37,13 +37,6 @@ public class DevBuddySettingsService {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class SettingsData {
         private String projectsRoot;
-        private String githubToken;
-        private String githubUsername;
-        private String githubDisplayName;
-        private String githubProfileUrl;
-        private String githubAvatarUrl;
-        private Boolean githubDefaultPrivate;
-        private String githubOauthClientId;
         private Integer contextWindowTokens;
         private Double compactThresholdRatio;
         private Integer maxOutputTokens;
@@ -270,56 +263,12 @@ public class DevBuddySettingsService {
         return lower.contains("junit-") || (!tmpDir.isBlank() && lower.startsWith(tmpDir));
     }
 
-    public synchronized String getEffectiveGithubOauthClientId() {
-        SettingsData data = load();
-        if (data.getGithubOauthClientId() != null && !data.getGithubOauthClientId().isBlank()) {
-            return data.getGithubOauthClientId().trim();
-        }
-        String configured = properties.getGithub().getOauthClientId();
-        return (configured != null && !configured.isBlank()) ? configured.trim() : "";
-    }
-
-    public synchronized void updateGithubOauthClientId(String clientId) {
-        SettingsData data = load();
-        data.setGithubOauthClientId((clientId == null || clientId.isBlank()) ? null : clientId.trim());
-        save(data);
-    }
-
     public synchronized void updateProjectsRoot(String path) {
         if (path == null || path.isBlank()) {
             return;
         }
         SettingsData data = load();
         data.setProjectsRoot(Path.of(path.trim()).toAbsolutePath().normalize().toString());
-        save(data);
-    }
-
-    public synchronized void saveGitHubAccount(
-            String token,
-            String username,
-            String displayName,
-            String profileUrl,
-            String avatarUrl
-    ) {
-        SettingsData data = load();
-        data.setGithubToken(token);
-        data.setGithubUsername(username);
-        data.setGithubDisplayName(displayName);
-        data.setGithubProfileUrl(profileUrl);
-        data.setGithubAvatarUrl(avatarUrl);
-        if (data.getGithubDefaultPrivate() == null) {
-            data.setGithubDefaultPrivate(properties.getGithub().isDefaultPrivateRepos());
-        }
-        save(data);
-    }
-
-    public synchronized void clearGitHubAccount() {
-        SettingsData data = load();
-        data.setGithubToken(null);
-        data.setGithubUsername(null);
-        data.setGithubDisplayName(null);
-        data.setGithubProfileUrl(null);
-        data.setGithubAvatarUrl(null);
         save(data);
     }
 

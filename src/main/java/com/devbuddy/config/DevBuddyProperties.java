@@ -17,7 +17,6 @@ public class DevBuddyProperties {
     private Goal goal = new Goal();
     private Storage storage = new Storage();
     private Workspace workspace = new Workspace();
-    private GitHub github = new GitHub();
     private Web web = new Web();
     private Browser browser = new Browser();
 
@@ -103,17 +102,6 @@ public class DevBuddyProperties {
         private int commandTimeoutSeconds = 120;
         private boolean requireApprovalForCommands = true;
         private boolean requireApprovalForWrites = false;
-    }
-
-    /**
-     * Settings for optional GitHub repository creation and push integration.
-     */
-    @Data
-    public static class GitHub {
-        private String apiBaseUrl = "https://api.github.com";
-        private String oauthBaseUrl = "https://github.com";
-        private String oauthClientId = "";
-        private boolean defaultPrivateRepos = true;
     }
 
     /**

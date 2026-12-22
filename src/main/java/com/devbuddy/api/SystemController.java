@@ -6,7 +6,6 @@ import com.devbuddy.llm.LlmClient;
 import com.devbuddy.llm.dto.ModelInfo;
 import com.devbuddy.skills.SkillService;
 import com.devbuddy.workspace.GitCheckpointService;
-import com.devbuddy.workspace.GitHubService;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -46,7 +45,6 @@ public class SystemController {
     private final SkillService skillService;
     private final GitCheckpointService gitCheckpointService;
     private final DevBuddySettingsService settingsService;
-    private final GitHubService gitHubService;
 
     @GetMapping("/status")
     public Map<String, Object> status() {
@@ -86,7 +84,6 @@ public class SystemController {
         payload.put("reviewOnlyAtEnd", properties.getGoal().isReviewOnlyAtEnd());
         payload.put("userInteractionTimeoutSeconds", properties.getGoal().getUserInteractionTimeoutSeconds());
         payload.put("gitAvailable", gitCheckpointService.isGitAvailable());
-        payload.put("github", gitHubService.getStatus());
         payload.put("skillsCount", skillService.listSkills().size());
         payload.put("error", error);
         return payload;

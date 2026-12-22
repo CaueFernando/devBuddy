@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DevBuddy — Orquestrador Agêntico Local</title>
+    <link rel="icon" type="image/png" href="/devbuddy-icon.png">
     <link rel="stylesheet" href="/styles.css">
     <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
 </head>
@@ -13,7 +14,7 @@
     <header class="topbar">
         <div class="topbar-left">
             <div class="brand">
-                <span class="brand-logo" aria-hidden="true">⚡</span>
+                <img src="/devbuddy-icon.png" alt="DevBuddy" class="brand-logo-img">
                 <span class="brand-name">DevBuddy</span>
             </div>
 
@@ -24,17 +25,11 @@
                     <span class="folder-icon" aria-hidden="true">📁</span>
                     <span id="workspaceDisplayName">Nenhum</span>
                 </span>
-                <button id="newProjectBtn" type="button" class="btn btn-primary btn-sm" title="Criar novo projeto (pasta + Git + GitHub opcional)">
+                <button id="newProjectBtn" type="button" class="btn btn-primary btn-sm" title="Criar novo projeto (pasta + Git local)">
                     + Novo Projeto
                 </button>
                 <button id="chooseWorkspaceBtn" type="button" class="btn btn-secondary btn-sm" title="Abrir pasta existente">
                     Abrir
-                </button>
-                <a id="workspaceGitHubLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm hidden" title="Abrir repositório no GitHub">
-                    GitHub ↗
-                </a>
-                <button id="pushGitHubBtn" type="button" class="btn btn-secondary btn-sm hidden" title="Enviar commits locais para origin (git push)">
-                    ⬆ Push
                 </button>
             </div>
         </div>
@@ -45,11 +40,6 @@
                 <span id="llmStatusText">Verificando Ollama...</span>
             </span>
             <button id="refreshStatusBtn" type="button" class="btn btn-icon" title="Atualizar status e modelos">↻</button>
-
-            <button id="githubConnectBtn" type="button" class="github-status-btn offline" title="Conectar conta do GitHub">
-                <span class="dot"></span>
-                <span id="githubStatusText">GitHub</span>
-            </button>
 
             <button id="contextMeterBtn" type="button" class="context-meter" title="Configurar janela de contexto e auto-compactação">
                 <span id="tokenCountText">0 / 131.072</span>
@@ -156,17 +146,19 @@
             <div class="timeline-wrap">
                 <div id="timeline" class="timeline">
                     <div class="welcome-card">
-                        <h2>Bem-vindo ao DevBuddy</h2>
-                        <p>Orquestrador agêntico local em Java 25 + Spring Boot conectado ao <strong>Ollama</strong> com modelo único (padrão <code>muse-glimmer-1.5:30b</code>) para preservar o KV Cache na GPU.</p>
+                        <div class="welcome-brand-header">
+                            <img src="/devbuddy-icon.png" alt="" class="welcome-logo-img">
+                            <h2>Bem-vindo ao DevBuddy</h2>
+                        </div>
+                        <p>Orquestrador agêntico local em Java 25 + Spring Boot conectado ao <strong>Ollama</strong> com modelo único para preservar o KV Cache no seu hardware.</p>
                         <ul>
                             <li>Confira se o <strong>Ollama</strong> está ativo (porta <code>11434</code>).</li>
-                            <li>Crie um projeto novo com Git e GitHub automático, ou abra uma pasta existente.</li>
+                            <li>Crie um projeto novo com repositório Git local pronto, ou abra uma pasta existente.</li>
                             <li>Descreva a tarefa ou cole/anexe imagens (<code>Ctrl+V</code>) no campo abaixo.</li>
                         </ul>
                         <div class="welcome-quick-actions">
                             <button id="welcomeNewProjectBtn" type="button" class="btn btn-primary btn-sm">+ Criar Novo Projeto</button>
                             <button id="welcomeOpenFolderBtn" type="button" class="btn btn-secondary btn-sm">📁 Abrir Pasta Existente</button>
-                            <button id="welcomeGithubBtn" type="button" class="btn btn-secondary btn-sm">🔗 Entrar no GitHub</button>
                         </div>
                     </div>
                 </div>
@@ -270,22 +262,7 @@
                         <button id="browseProjectParentBtn" type="button" class="btn btn-secondary btn-sm">Alterar</button>
                     </div>
                 </div>
-
-                <div class="github-compact-row">
-                    <div id="projectGithubConnectedPanel" class="github-inline-connected hidden">
-                        <label class="modal-checkbox">
-                            <input id="projectCreateGithub" type="checkbox" checked>
-                            <span>Criar no GitHub (<strong id="projectGithubUser">@user</strong>)</span>
-                        </label>
-                        <select id="projectGithubVisibility" class="compact-select" aria-label="Visibilidade no GitHub">
-                            <option value="private">🔒 Privado</option>
-                            <option value="public">🌐 Público</option>
-                        </select>
-                    </div>
-                    <div id="projectGithubDisconnectedPanel" class="github-inline-disconnected">
-                        <button id="connectGithubFromProjectBtn" type="button" class="btn btn-ghost btn-sm">🔗 Entrar no GitHub para criar repo automático</button>
-                    </div>
-                </div>
+                <p class="field-hint" style="margin: 2px 0 0 0;">O projeto é criado com <code>.gitignore</code>, <code>README.md</code> e repositório Git local (<code>git init</code> + commit inicial) pronto para conectar a qualquer remoto depois.</p>
             </div>
 
             <div id="tabOpenFolderPanel" class="tab-panel hidden">
@@ -298,83 +275,6 @@
         <div id="newProjectFooter" class="modal-footer">
             <button id="cancelNewProjectBtn" type="button" class="btn btn-secondary">Cancelar</button>
             <button id="confirmNewProjectBtn" type="button" class="btn btn-primary">Criar</button>
-        </div>
-    </div>
-</div>
-
-<!-- GitHub Account Modal (OAuth Device Flow + PAT fallback) -->
-<div id="githubModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="githubModalTitle">
-    <div class="modal-dialog modal-dialog-sm">
-        <div class="modal-header">
-            <h3 id="githubModalTitle">Conta do GitHub</h3>
-            <button id="closeGithubModalBtn" type="button" class="btn btn-icon" title="Fechar">✕</button>
-        </div>
-        <div class="modal-body">
-            <div id="githubConnectedView" class="hidden">
-                <div class="github-profile-card">
-                    <div>
-                        <div class="github-profile-name" id="githubConnectedName">—</div>
-                        <div class="github-profile-handle">
-                            <a id="githubConnectedLink" href="#" target="_blank" rel="noopener noreferrer">@user</a>
-                            · <code id="githubMaskedToken">****</code>
-                        </div>
-                        <div class="field-hint" id="githubTokenSourceHint">Salvo localmente em <code>data/settings.json</code>.</div>
-                    </div>
-                </div>
-                <div class="github-disconnect-row">
-                    <button id="disconnectGithubBtn" type="button" class="btn btn-danger btn-sm">Desconectar</button>
-                </div>
-            </div>
-
-            <div id="githubDisconnectedView">
-                <div class="segmented-tabs" role="tablist">
-                    <button id="tabGithubOauthBtn" type="button" class="segmented-tab active" role="tab" aria-selected="true">Entrar com GitHub</button>
-                    <button id="tabGithubTokenBtn" type="button" class="segmented-tab" role="tab" aria-selected="false">Usar Token</button>
-                </div>
-
-                <div id="tabGithubOauthPanel" class="tab-panel">
-                    <p class="modal-desc">
-                        Login via navegador usando <strong>OAuth Device Flow</strong> do GitHub.
-                        Crie um <a class="inline-link" href="https://github.com/settings/applications/new" target="_blank" rel="noopener noreferrer">OAuth App ↗</a> uma única vez, marque <em>Enable Device Flow</em> e cole o <strong>Client ID</strong> abaixo.
-                    </p>
-                    <div class="form-field">
-                        <label for="githubOauthClientIdInput">OAuth Client ID</label>
-                        <input id="githubOauthClientIdInput" type="text" placeholder="Ov23li..." autocomplete="off" spellcheck="false">
-                    </div>
-
-                    <div id="githubDeviceCodePanel" class="device-code-box hidden">
-                        <div class="field-hint">Digite este código na página do GitHub:</div>
-                        <div class="device-code-row">
-                            <code id="githubUserCode" class="device-code-value">----</code>
-                            <button id="copyGithubUserCodeBtn" type="button" class="btn btn-secondary btn-sm">Copiar</button>
-                        </div>
-                        <div class="device-code-actions">
-                            <a id="githubDeviceVerifyLink" class="btn btn-primary btn-sm" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">Abrir GitHub ↗</a>
-                            <span id="githubDeviceStatus" class="field-hint">Aguardando autorização...</span>
-                        </div>
-                    </div>
-                </div>
-
-                <div id="tabGithubTokenPanel" class="tab-panel hidden">
-                    <p class="modal-desc">
-                        Cole um <strong>Personal Access Token</strong> com escopo <code>repo</code>. Salvo apenas localmente em <code>data/settings.json</code>.
-                    </p>
-                    <a class="btn btn-secondary btn-sm" href="https://github.com/settings/tokens/new?scopes=repo&description=DevBuddy" target="_blank" rel="noopener noreferrer">
-                        Gerar Token no GitHub ↗
-                    </a>
-                    <div class="form-field" style="margin-top: 10px;">
-                        <label for="githubTokenInput">Personal Access Token</label>
-                        <input id="githubTokenInput" type="password" placeholder="ghp_... ou github_pat_..." autocomplete="off" spellcheck="false">
-                    </div>
-                </div>
-            </div>
-
-            <div id="githubModalError" class="folder-modal-error hidden"></div>
-        </div>
-        <div class="modal-footer">
-            <button id="cancelGithubBtn" type="button" class="btn btn-secondary">Fechar</button>
-            <button id="startGithubOauthBtn" type="button" class="btn btn-primary">Entrar com GitHub</button>
-            <button id="confirmGithubConnectBtn" type="button" class="btn btn-primary hidden">Conectar</button>
         </div>
     </div>
 </div>

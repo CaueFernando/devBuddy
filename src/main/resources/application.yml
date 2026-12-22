@@ -65,11 +65,6 @@ devbuddy:
     command-timeout-seconds: 120
     require-approval-for-commands: true
     require-approval-for-writes: false
-  github:
-    api-base-url: https://api.github.com
-    oauth-base-url: https://github.com
-    oauth-client-id: ""
-    default-private-repos: true
   web:
     enabled-by-default: true
     search-endpoint: https://html.duckduckgo.com/html/

@@ -10,17 +10,11 @@ const state = {
     generationProgressNode: null,
     activeTypewriter: null,
     currentWorkspacePath: "",
-    currentGitRemoteUrl: null,
     projectsRoot: "",
-    githubStatus: { connected: false },
     activeGoalState: null,
     folderBrowserPath: "",
     folderBrowserParent: null,
     folderPickerMode: "workspace",
-    returnToNewProjectAfterGithub: false,
-    githubAuthMode: "oauth",
-    githubPollTimerId: null,
-    githubDeviceCode: null,
     focusStartTime: null,
     focusTimerId: null,
     pendingImages: [],
@@ -57,15 +51,11 @@ const els = {
     llmStatusBadge: document.getElementById("llmStatusBadge"),
     llmStatusText: document.getElementById("llmStatusText"),
     refreshStatusBtn: document.getElementById("refreshStatusBtn"),
-    githubConnectBtn: document.getElementById("githubConnectBtn"),
-    githubStatusText: document.getElementById("githubStatusText"),
     modelSelect: document.getElementById("modelSelect"),
     newProjectBtn: document.getElementById("newProjectBtn"),
     chooseWorkspaceBtn: document.getElementById("chooseWorkspaceBtn"),
     workspaceDisplayBadge: document.getElementById("workspaceDisplayBadge"),
     workspaceDisplayName: document.getElementById("workspaceDisplayName"),
-    workspaceGitHubLink: document.getElementById("workspaceGitHubLink"),
-    pushGitHubBtn: document.getElementById("pushGitHubBtn"),
     modeSelect: document.getElementById("modeSelect"),
     autoApproveWrites: document.getElementById("autoApproveWrites"),
     autoApproveCommands: document.getElementById("autoApproveCommands"),
@@ -182,40 +172,9 @@ const els = {
     projectNameInput: document.getElementById("projectNameInput"),
     projectParentInput: document.getElementById("projectParentInput"),
     browseProjectParentBtn: document.getElementById("browseProjectParentBtn"),
-    projectGithubConnectedPanel: document.getElementById("projectGithubConnectedPanel"),
-    projectGithubDisconnectedPanel: document.getElementById("projectGithubDisconnectedPanel"),
-    projectCreateGithub: document.getElementById("projectCreateGithub"),
-    projectGithubUser: document.getElementById("projectGithubUser"),
-    projectGithubVisibility: document.getElementById("projectGithubVisibility"),
-    connectGithubFromProjectBtn: document.getElementById("connectGithubFromProjectBtn"),
     newProjectError: document.getElementById("newProjectError"),
-    githubModal: document.getElementById("githubModal"),
-    closeGithubModalBtn: document.getElementById("closeGithubModalBtn"),
-    cancelGithubBtn: document.getElementById("cancelGithubBtn"),
-    startGithubOauthBtn: document.getElementById("startGithubOauthBtn"),
-    confirmGithubConnectBtn: document.getElementById("confirmGithubConnectBtn"),
-    tabGithubOauthBtn: document.getElementById("tabGithubOauthBtn"),
-    tabGithubTokenBtn: document.getElementById("tabGithubTokenBtn"),
-    tabGithubOauthPanel: document.getElementById("tabGithubOauthPanel"),
-    tabGithubTokenPanel: document.getElementById("tabGithubTokenPanel"),
-    githubOauthClientIdInput: document.getElementById("githubOauthClientIdInput"),
-    githubDeviceCodePanel: document.getElementById("githubDeviceCodePanel"),
-    githubUserCode: document.getElementById("githubUserCode"),
-    copyGithubUserCodeBtn: document.getElementById("copyGithubUserCodeBtn"),
-    githubDeviceVerifyLink: document.getElementById("githubDeviceVerifyLink"),
-    githubDeviceStatus: document.getElementById("githubDeviceStatus"),
-    githubConnectedView: document.getElementById("githubConnectedView"),
-    githubDisconnectedView: document.getElementById("githubDisconnectedView"),
-    githubConnectedName: document.getElementById("githubConnectedName"),
-    githubConnectedLink: document.getElementById("githubConnectedLink"),
-    githubMaskedToken: document.getElementById("githubMaskedToken"),
-    githubTokenSourceHint: document.getElementById("githubTokenSourceHint"),
-    disconnectGithubBtn: document.getElementById("disconnectGithubBtn"),
-    githubTokenInput: document.getElementById("githubTokenInput"),
-    githubModalError: document.getElementById("githubModalError"),
     welcomeNewProjectBtn: document.getElementById("welcomeNewProjectBtn"),
-    welcomeOpenFolderBtn: document.getElementById("welcomeOpenFolderBtn"),
-    welcomeGithubBtn: document.getElementById("welcomeGithubBtn")
+    welcomeOpenFolderBtn: document.getElementById("welcomeOpenFolderBtn")
 };
 
 async function api(url, options = {}) {
@@ -352,12 +311,8 @@ function bindEvents() {
     els.webAccessEnabled.addEventListener("change", syncSessionConfig);
 
     els.newProjectBtn.addEventListener("click", openNewProjectModal);
-    els.pushGitHubBtn.addEventListener("click", pushActiveWorkspace);
-    els.githubConnectBtn.addEventListener("click", () => openGitHubModal(false));
-
     if (els.welcomeNewProjectBtn) els.welcomeNewProjectBtn.addEventListener("click", openNewProjectModal);
     if (els.welcomeOpenFolderBtn) els.welcomeOpenFolderBtn.addEventListener("click", () => openFolderPicker("workspace"));
-    if (els.welcomeGithubBtn) els.welcomeGithubBtn.addEventListener("click", () => openGitHubModal(false));
     if (els.sidebarNewProjectBtn) els.sidebarNewProjectBtn.addEventListener("click", openNewProjectModal);
 
     els.timeline.addEventListener("wheel", (e) => {
@@ -415,39 +370,9 @@ function bindEvents() {
         }
     });
     els.browseProjectParentBtn.addEventListener("click", () => openFolderPicker("project-parent"));
-    els.connectGithubFromProjectBtn.addEventListener("click", () => {
-        closeNewProjectModal();
-        openGitHubModal(true);
-    });
     els.newProjectModal.addEventListener("click", (e) => {
         if (e.target === els.newProjectModal) {
             closeNewProjectModal();
-        }
-    });
-
-    els.tabGithubOauthBtn.addEventListener("click", () => setGithubAuthTab("oauth"));
-    els.tabGithubTokenBtn.addEventListener("click", () => setGithubAuthTab("token"));
-    els.startGithubOauthBtn.addEventListener("click", startGithubDeviceFlow);
-    els.copyGithubUserCodeBtn.addEventListener("click", copyGithubUserCode);
-    els.closeGithubModalBtn.addEventListener("click", closeGitHubModal);
-    els.cancelGithubBtn.addEventListener("click", closeGitHubModal);
-    els.confirmGithubConnectBtn.addEventListener("click", connectGitHub);
-    els.disconnectGithubBtn.addEventListener("click", disconnectGitHub);
-    els.githubTokenInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-            e.preventDefault();
-            connectGitHub();
-        }
-    });
-    els.githubOauthClientIdInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-            e.preventDefault();
-            startGithubDeviceFlow();
-        }
-    });
-    els.githubModal.addEventListener("click", (e) => {
-        if (e.target === els.githubModal) {
-            closeGitHubModal();
         }
     });
 
@@ -555,8 +480,6 @@ function bindEvents() {
                 closeFolderPicker();
             } else if (!els.contextSettingsModal.classList.contains("hidden")) {
                 closeContextSettingsModal();
-            } else if (!els.githubModal.classList.contains("hidden")) {
-                closeGitHubModal();
             } else if (!els.newProjectModal.classList.contains("hidden")) {
                 closeNewProjectModal();
             }
@@ -628,9 +551,6 @@ async function loadSystemStatus() {
             state.userInteractionTimeoutSeconds = status.userInteractionTimeoutSeconds;
         }
         updateTokenMeter(state.lastPromptTokens, state.contextWindowTokens);
-        if (status.github) {
-            applyGitHubStatus(status.github);
-        }
     } catch (err) {
         els.llmStatusBadge.classList.remove("online");
         els.llmStatusBadge.classList.add("offline");
@@ -646,31 +566,6 @@ function ensureSelectOption(selectEl, value) {
         opt.value = value;
         opt.textContent = value;
         selectEl.appendChild(opt);
-    }
-}
-
-function applyGitHubStatus(github) {
-    state.githubStatus = github || { connected: false };
-    const connected = !!state.githubStatus.connected;
-    els.githubConnectBtn.classList.toggle("online", connected);
-    els.githubConnectBtn.classList.toggle("offline", !connected);
-    if (connected) {
-        const label = state.githubStatus.username ? `@${state.githubStatus.username}` : "GitHub";
-        els.githubStatusText.textContent = label;
-        els.githubConnectBtn.title = `GitHub conectado como ${label}`;
-    } else {
-        els.githubStatusText.textContent = "GitHub";
-        els.githubConnectBtn.title = "Vincular conta do GitHub";
-    }
-    syncNewProjectGithubPanel();
-}
-
-async function loadGitHubStatus() {
-    try {
-        const status = await api("/api/github/status");
-        applyGitHubStatus(status);
-    } catch {
-        // Keep last known status.
     }
 }
 
@@ -731,18 +626,19 @@ async function selectSession(id) {
     if (events.length === 0) {
         els.timeline.innerHTML = `
             <div class="welcome-card">
-                <h2>Sessão pronta</h2>
+                <div class="welcome-brand-header">
+                    <img src="/devbuddy-icon.png" alt="" class="welcome-logo-img">
+                    <h2>Sessão pronta</h2>
+                </div>
                 <p>Workspace: <code>${escapeHtml(data.session.workspacePath)}</code></p>
                 <p>Envie uma instrução abaixo para iniciar o loop agêntico.</p>
                 <div class="welcome-quick-actions">
                     <button type="button" class="btn btn-primary btn-sm" data-action="new-project">+ Criar Novo Projeto</button>
                     <button type="button" class="btn btn-secondary btn-sm" data-action="open-folder">📁 Abrir Pasta Existente</button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-action="connect-github">🔗 Vincular GitHub</button>
                 </div>
             </div>`;
         els.timeline.querySelector("[data-action='new-project']")?.addEventListener("click", openNewProjectModal);
         els.timeline.querySelector("[data-action='open-folder']")?.addEventListener("click", () => openFolderPicker("workspace"));
-        els.timeline.querySelector("[data-action='connect-github']")?.addEventListener("click", () => openGitHubModal(false));
     } else {
         for (const ev of events) {
             handleAgentEvent(ev, true);
@@ -770,9 +666,7 @@ async function patchActiveSession(patch) {
 
 function applySessionSummary(s) {
     state.currentWorkspacePath = s.workspacePath || "";
-    state.currentGitRemoteUrl = s.gitRemoteUrl || null;
     updateWorkspaceButtonLabel(state.currentWorkspacePath);
-    updateGitHubWorkspaceButtons(state.currentGitRemoteUrl);
     const sessionModel = s.model || s.plannerModel || "";
     if (sessionModel) {
         ensureSelectOption(els.modelSelect, sessionModel);
@@ -1299,22 +1193,46 @@ function renderSpecDocsModal(spec) {
 async function renderMermaidBlocks(container) {
     if (!container || typeof window.mermaid === "undefined") return;
     try {
-        window.mermaid.initialize({ startOnLoad: false, theme: "dark" });
-        const codeBlocks = container.querySelectorAll("pre code.language-mermaid");
-        let idx = 0;
-        for (const codeEl of codeBlocks) {
-            const target = codeEl.closest(".code-block-wrap") || codeEl.closest("pre");
-            const source = codeEl.textContent || "";
-            if (!target || !source.trim()) continue;
-            const id = `devbuddy-mermaid-${Date.now()}-${idx++}`;
+        window.mermaid.initialize({
+            startOnLoad: false,
+            theme: "dark",
+            suppressErrorRendering: true
+        });
+    } catch {
+        return;
+    }
+
+    const codeBlocks = container.querySelectorAll("pre code.language-mermaid");
+    let idx = 0;
+    for (const codeEl of codeBlocks) {
+        const target = codeEl.closest(".code-block-wrap") || codeEl.closest("pre");
+        const source = codeEl.textContent || "";
+        if (!target || !source.trim()) continue;
+        const id = `devbuddy-mermaid-${Date.now()}-${idx++}`;
+        try {
+            if (typeof window.mermaid.parse === "function") {
+                const ok = await window.mermaid.parse(source, { suppressErrors: true });
+                if (!ok) continue;
+            }
             const { svg } = await window.mermaid.render(id, source);
+            if (!svg || /aria-roledescription="error"|Syntax error in text/i.test(svg)) {
+                continue;
+            }
             const wrap = document.createElement("div");
             wrap.className = "mermaid-render";
             wrap.innerHTML = svg;
             target.replaceWith(wrap);
+        } catch {
+            // Keep original code block if diagram syntax is invalid.
+        } finally {
+            document.getElementById("d" + id)?.remove();
+            const maybeTemp = document.getElementById(id);
+            if (maybeTemp && maybeTemp.parentElement === document.body) {
+                maybeTemp.remove();
+            }
+            document.querySelectorAll('body > svg[aria-roledescription="error"]').forEach((el) => el.remove());
+            document.querySelectorAll('body > div > svg[aria-roledescription="error"]').forEach((el) => el.parentElement?.remove());
         }
-    } catch {
-        // Keep original code block if Mermaid CDN fails or diagram syntax is invalid.
     }
 }
 
@@ -1906,16 +1824,6 @@ function updateWorkspaceButtonLabel(path) {
     els.workspaceDisplayBadge.title = path;
 }
 
-function updateGitHubWorkspaceButtons(remoteUrl) {
-    const hasRemote = !!remoteUrl;
-    els.workspaceGitHubLink.classList.toggle("hidden", !hasRemote);
-    els.pushGitHubBtn.classList.toggle("hidden", !hasRemote);
-    if (hasRemote) {
-        els.workspaceGitHubLink.href = remoteUrl;
-        els.workspaceGitHubLink.title = `Abrir ${remoteUrl}`;
-    }
-}
-
 function categoryCssClass(category) {
     return "cat-" + String(category || "executing").toLowerCase();
 }
@@ -2088,17 +1996,12 @@ async function openNewProjectModal() {
             state.projectsRoot = defaults.projectsRoot;
             els.projectParentInput.value = defaults.projectsRoot;
         }
-        if (defaults.github) {
-            applyGitHubStatus(defaults.github);
-        }
-        els.projectGithubVisibility.value = defaults.github?.defaultPrivate === false ? "public" : "private";
     } catch {
         if (!els.projectParentInput.value.trim()) {
             els.projectParentInput.value = state.projectsRoot || "";
         }
     }
 
-    syncNewProjectGithubPanel();
     els.newProjectModal.classList.remove("hidden");
     els.projectNameInput.focus();
 }
@@ -2107,22 +2010,9 @@ function closeNewProjectModal() {
     els.newProjectModal.classList.add("hidden");
 }
 
-function syncNewProjectGithubPanel() {
-    const connected = !!state.githubStatus?.connected;
-    els.projectGithubConnectedPanel.classList.toggle("hidden", !connected);
-    els.projectGithubDisconnectedPanel.classList.toggle("hidden", connected);
-    if (connected) {
-        els.projectGithubUser.textContent = state.githubStatus.username
-            ? `@${state.githubStatus.username}`
-            : "conta conectada";
-    }
-}
-
 async function submitNewProject() {
     const name = els.projectNameInput.value.trim();
     const parentPath = els.projectParentInput.value.trim();
-    const createGithubRepo = !!state.githubStatus?.connected && els.projectCreateGithub.checked;
-    const privateRepo = els.projectGithubVisibility.value !== "public";
 
     els.newProjectError.classList.add("hidden");
     if (!name) {
@@ -2133,7 +2023,7 @@ async function submitNewProject() {
 
     els.confirmNewProjectBtn.disabled = true;
     const originalText = els.confirmNewProjectBtn.textContent;
-    els.confirmNewProjectBtn.textContent = createGithubRepo ? "Criando..." : "Criando...";
+    els.confirmNewProjectBtn.textContent = "Criando...";
 
     try {
         const res = await api("/api/projects", {
@@ -2142,8 +2032,6 @@ async function submitNewProject() {
                 name,
                 parentPath,
                 initGit: true,
-                createGithubRepo,
-                privateRepo,
                 createSession: true,
                 model: els.modelSelect.value || "",
                 plannerModel: els.modelSelect.value || "",
@@ -2160,14 +2048,10 @@ async function submitNewProject() {
             await selectSession(res.session.id);
         }
 
-        if (project.githubCreated && project.pushed) {
-            appendNotice("info", `✅ Projeto "${project.name}" criado e enviado para ${project.githubRepoUrl}`);
-        } else if (project.githubCreated) {
-            appendNotice("warn", `⚠️ ${project.warning || "Repositório criado no GitHub, mas o push falhou."}`);
-        } else if (project.warning) {
+        if (project.warning) {
             appendNotice("warn", `⚠️ ${project.warning}`);
         } else {
-            appendNotice("info", `✅ Projeto "${project.name}" criado em ${project.workspacePath}.`);
+            appendNotice("info", `✅ Projeto "${project.name}" criado com Git local em ${project.workspacePath}.`);
         }
     } catch (err) {
         els.newProjectError.textContent = err.message;
@@ -2175,234 +2059,6 @@ async function submitNewProject() {
     } finally {
         els.confirmNewProjectBtn.disabled = false;
         els.confirmNewProjectBtn.textContent = originalText;
-    }
-}
-
-/* ---------- GitHub Account Modal (OAuth Device Flow + PAT) ---------- */
-
-function stopGithubPolling() {
-    if (state.githubPollTimerId) {
-        clearTimeout(state.githubPollTimerId);
-        state.githubPollTimerId = null;
-    }
-    state.githubDeviceCode = null;
-}
-
-function setGithubAuthTab(mode) {
-    state.githubAuthMode = mode;
-    const isOauth = mode === "oauth";
-    els.tabGithubOauthBtn.classList.toggle("active", isOauth);
-    els.tabGithubOauthBtn.setAttribute("aria-selected", String(isOauth));
-    els.tabGithubTokenBtn.classList.toggle("active", !isOauth);
-    els.tabGithubTokenBtn.setAttribute("aria-selected", String(!isOauth));
-    els.tabGithubOauthPanel.classList.toggle("hidden", !isOauth);
-    els.tabGithubTokenPanel.classList.toggle("hidden", isOauth);
-    els.githubModalError.classList.add("hidden");
-
-    const connected = !!state.githubStatus?.connected;
-    els.startGithubOauthBtn.classList.toggle("hidden", connected || !isOauth);
-    els.confirmGithubConnectBtn.classList.toggle("hidden", connected || isOauth);
-}
-
-async function openGitHubModal(returnToNewProject = false) {
-    stopGithubPolling();
-    state.returnToNewProjectAfterGithub = returnToNewProject;
-    els.githubModalError.classList.add("hidden");
-    els.githubTokenInput.value = "";
-    els.githubDeviceCodePanel.classList.add("hidden");
-
-    await loadGitHubStatus();
-    try {
-        const cfg = await api("/api/github/config");
-        if (cfg.oauthClientId) {
-            els.githubOauthClientIdInput.value = cfg.oauthClientId;
-        }
-    } catch {
-        // Non-critical config lookup.
-    }
-
-    renderGitHubModalState();
-    els.githubModal.classList.remove("hidden");
-}
-
-function closeGitHubModal() {
-    stopGithubPolling();
-    els.githubModal.classList.add("hidden");
-    if (state.returnToNewProjectAfterGithub) {
-        state.returnToNewProjectAfterGithub = false;
-        els.newProjectModal.classList.remove("hidden");
-        syncNewProjectGithubPanel();
-    }
-}
-
-function renderGitHubModalState() {
-    const connected = !!state.githubStatus?.connected;
-    els.githubConnectedView.classList.toggle("hidden", !connected);
-    els.githubDisconnectedView.classList.toggle("hidden", connected);
-
-    if (connected) {
-        els.startGithubOauthBtn.classList.add("hidden");
-        els.confirmGithubConnectBtn.classList.add("hidden");
-        const user = state.githubStatus.username || "conta conectada";
-        els.githubConnectedName.textContent = state.githubStatus.displayName || user;
-        els.githubConnectedLink.textContent = state.githubStatus.username ? `@${user}` : "Perfil";
-        els.githubConnectedLink.href = state.githubStatus.profileUrl || "https://github.com";
-        els.githubMaskedToken.textContent = state.githubStatus.maskedToken || "****";
-        els.githubTokenSourceHint.innerHTML = state.githubStatus.source === "env"
-            ? "Usando variável de ambiente <code>GITHUB_TOKEN</code>."
-            : "Salvo localmente em <code>data/settings.json</code>.";
-        els.disconnectGithubBtn.classList.toggle("hidden", state.githubStatus.source === "env");
-    } else {
-        setGithubAuthTab(state.githubAuthMode || "oauth");
-    }
-}
-
-async function startGithubDeviceFlow() {
-    stopGithubPolling();
-    els.githubModalError.classList.add("hidden");
-    const clientId = els.githubOauthClientIdInput.value.trim();
-
-    els.startGithubOauthBtn.disabled = true;
-    const prevText = els.startGithubOauthBtn.textContent;
-    els.startGithubOauthBtn.textContent = "Iniciando...";
-    try {
-        const start = await api("/api/github/oauth/device/start", {
-            method: "POST",
-            body: JSON.stringify({ clientId })
-        });
-        state.githubDeviceCode = start.deviceCode;
-        els.githubUserCode.textContent = start.userCode;
-        els.githubDeviceVerifyLink.href = start.verificationUri || "https://github.com/login/device";
-        els.githubDeviceStatus.textContent = "Aguardando autorização no navegador...";
-        els.githubDeviceCodePanel.classList.remove("hidden");
-        window.open(start.verificationUri || "https://github.com/login/device", "_blank", "noopener");
-
-        scheduleGithubPoll(start.deviceCode, clientId, Math.max(3, start.interval || 5));
-    } catch (err) {
-        els.githubModalError.textContent = err.message;
-        els.githubModalError.classList.remove("hidden");
-    } finally {
-        els.startGithubOauthBtn.disabled = false;
-        els.startGithubOauthBtn.textContent = prevText;
-    }
-}
-
-function scheduleGithubPoll(deviceCode, clientId, intervalSeconds) {
-    state.githubPollTimerId = setTimeout(async () => {
-        if (state.githubDeviceCode !== deviceCode) return;
-        try {
-            const res = await api("/api/github/oauth/device/poll", {
-                method: "POST",
-                body: JSON.stringify({ deviceCode, clientId })
-            });
-            if (res.status === "connected" && res.account) {
-                stopGithubPolling();
-                applyGitHubStatus(res.account);
-                els.githubDeviceCodePanel.classList.add("hidden");
-                renderGitHubModalState();
-                if (state.returnToNewProjectAfterGithub) {
-                    closeGitHubModal();
-                }
-                return;
-            }
-            if (res.status === "pending") {
-                els.githubDeviceStatus.textContent = res.message || "Aguardando autorização...";
-                scheduleGithubPoll(deviceCode, clientId, intervalSeconds);
-                return;
-            }
-            if (res.status === "slow_down") {
-                els.githubDeviceStatus.textContent = res.message || "Aguardando autorização...";
-                scheduleGithubPoll(deviceCode, clientId, intervalSeconds + 5);
-                return;
-            }
-            stopGithubPolling();
-            els.githubDeviceStatus.textContent = "";
-            els.githubModalError.textContent = res.message || "Autorização não concluída.";
-            els.githubModalError.classList.remove("hidden");
-        } catch (err) {
-            stopGithubPolling();
-            els.githubModalError.textContent = err.message;
-            els.githubModalError.classList.remove("hidden");
-        }
-    }, intervalSeconds * 1000);
-}
-
-async function copyGithubUserCode() {
-    const code = els.githubUserCode.textContent.trim();
-    if (!code) return;
-    try {
-        await navigator.clipboard.writeText(code);
-        els.copyGithubUserCodeBtn.textContent = "Copiado!";
-        setTimeout(() => { els.copyGithubUserCodeBtn.textContent = "Copiar"; }, 1400);
-    } catch {
-        els.copyGithubUserCodeBtn.textContent = "Erro";
-    }
-}
-
-async function connectGitHub() {
-    const token = els.githubTokenInput.value.trim();
-    els.githubModalError.classList.add("hidden");
-    if (!token) {
-        els.githubModalError.textContent = "Cole seu Personal Access Token do GitHub.";
-        els.githubModalError.classList.remove("hidden");
-        return;
-    }
-
-    els.confirmGithubConnectBtn.disabled = true;
-    els.confirmGithubConnectBtn.textContent = "Validando...";
-    try {
-        const status = await api("/api/github/connect", {
-            method: "POST",
-            body: JSON.stringify({ token })
-        });
-        applyGitHubStatus(status);
-        els.githubTokenInput.value = "";
-        renderGitHubModalState();
-        if (state.returnToNewProjectAfterGithub) {
-            closeGitHubModal();
-        }
-    } catch (err) {
-        els.githubModalError.textContent = err.message;
-        els.githubModalError.classList.remove("hidden");
-    } finally {
-        els.confirmGithubConnectBtn.disabled = false;
-        els.confirmGithubConnectBtn.textContent = "Conectar";
-    }
-}
-
-async function disconnectGitHub() {
-    stopGithubPolling();
-    els.githubModalError.classList.add("hidden");
-    try {
-        await api("/api/github/disconnect", { method: "DELETE" });
-        await loadGitHubStatus();
-        renderGitHubModalState();
-    } catch (err) {
-        els.githubModalError.textContent = err.message;
-        els.githubModalError.classList.remove("hidden");
-    }
-}
-
-async function pushActiveWorkspace() {
-    if (!state.currentWorkspacePath) return;
-    els.pushGitHubBtn.disabled = true;
-    const prev = els.pushGitHubBtn.textContent;
-    els.pushGitHubBtn.textContent = "Enviando...";
-    try {
-        const res = await api("/api/projects/push", {
-            method: "POST",
-            body: JSON.stringify({ workspacePath: state.currentWorkspacePath })
-        });
-        if (res.success) {
-            appendNotice("info", `⬆ Push concluído em origin/${res.branch}: ${res.message}`);
-        } else {
-            appendNotice("error", `Falha no push: ${res.message}`);
-        }
-    } catch (err) {
-        appendNotice("error", "Erro ao executar push: " + err.message);
-    } finally {
-        els.pushGitHubBtn.disabled = false;
-        els.pushGitHubBtn.textContent = prev;
     }
 }
 

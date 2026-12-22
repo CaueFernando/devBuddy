@@ -38,16 +38,11 @@ class ProjectAndGitHubControllerTest {
     private ObjectMapper objectMapper;
 
     @Test
-    void returnsProjectDefaultsAndGitHubStatus() throws Exception {
-        mockMvc.perform(get("/api/github/status"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.connected").isBoolean());
-
+    void returnsProjectDefaults() throws Exception {
         mockMvc.perform(get("/api/projects/defaults"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.projectsRoot").isString())
-                .andExpect(jsonPath("$.gitAvailable").isBoolean())
-                .andExpect(jsonPath("$.github.connected").isBoolean());
+                .andExpect(jsonPath("$.gitAvailable").isBoolean());
     }
 
     @Test
@@ -67,7 +62,6 @@ class ProjectAndGitHubControllerTest {
                 "parentPath", tempDir.toString(),
                 "description", "Created via MockMvc",
                 "initGit", true,
-                "createGithubRepo", false,
                 "createSession", true,
                 "model", "gemma-4-26b-a4b-it",
                 "plannerModel", "gemma-4-31b-it"

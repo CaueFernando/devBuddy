@@ -99,10 +99,10 @@ mvn test
 - **Human-in-the-Loop com Timeout Configurável:**
   - Clarificação pré-plano, aprovação de especificação (Plan Gate), bloqueios e auditoria visual exibem cards com opções, recomendação e contagem regressiva (padrão `30s`, ajustável na engrenagem **⚙**).
 
-- **Inspeção Real Headless (`inspect_web_page`), Git Checkpoints & GitHub:**
+- **Inspeção Real Headless (`inspect_web_page`) & Git Checkpoints:**
   - Audita aplicações rodando via Chrome/Edge headless (console, rede, overflow desktop/mobile, `eval_js`, `check_canvas` e screenshots).
   - Blindagem nativa para nunca matar nem inspecionar a própria porta do DevBuddy (`8080`).
-  - Botões **`+ Novo Projeto`**, **`GitHub`** e **`⬆ Push`** com suporte a OAuth Device Flow ou Personal Access Token salvo localmente em `data/settings.json`.
+  - O botão **`+ Novo Projeto`** inicializa automaticamente a pasta com `.gitignore`, `README.md` e repositório Git local (`git init` + commit inicial), pronto para conectar a qualquer remoto depois (GitHub, GitLab, Azure DevOps, etc.).
 
 ---
 
